@@ -1,5 +1,8 @@
 node_modules/
 client/dist/
+desktop/bin/
+desktop/obj/
+desktop/dist/
 data/
 runtime/
 models/

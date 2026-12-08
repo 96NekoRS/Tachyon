@@ -9,6 +9,10 @@
     "dev": "bun run scripts/dev.ts",
     "build": "bunx --bun vite build --config client/vite.config.ts",
     "start": "bun run server/src/index.ts",
+    "app": "bun run scripts/app.ts",
+    "app:build": "bun run scripts/app.ts --build-only",
+    "app:dev": "bun run scripts/app.ts --dev",
+    "app:shortcut": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install-shortcut.ps1",
     "typecheck": "bunx tsc --noEmit -p tsconfig.json && bunx tsc --noEmit -p client/tsconfig.json",
     "test": "bun test"
   },

@@ -6,7 +6,7 @@ import type {
   PleNgramFileInfo,
   WsServerEvent,
 } from "../../shared/types.ts";
-import { getAssetsDir, getClientDistDir } from "./config.ts";
+import { getAssetsDir, getClientDistDir, PROJECT_ROOT } from "./config.ts";
 import { getSettings, initDatabase, updateSettings } from "./db/database.ts";
 import { hydrateModelProfiles, scanModelLibrary } from "./gguf/scanner.ts";
 import { BenchmarkAutoTuner, type TrialRunner } from "./optimizer/benchmark.ts";
@@ -42,6 +42,7 @@ const MIME_MAP: Record<string, string> = {
   ".png": "image/png",
   ".json": "application/json",
   ".ico": "image/x-icon",
+  ".webmanifest": "application/manifest+json",
   ".woff2": "font/woff2",
 };
 
@@ -172,6 +173,34 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const iconPath = path.join(assetsDir, "icon.svg");
         if (fs.existsSync(iconPath)) {
           return serveStaticFile(iconPath);
+        }
+      }
+      if (url.pathname === "/assets/icon.ico" || url.pathname === "/favicon.ico") {
+        const icoPath = path.join(assetsDir, "icon.ico");
+        if (fs.existsSync(icoPath)) {
+          return serveStaticFile(icoPath);
+        }
+      }
+      if (url.pathname === "/assets/icon-192.png") {
+        const pngPath = path.join(assetsDir, "icon-192.png");
+        if (fs.existsSync(pngPath)) {
+          return serveStaticFile(pngPath);
+        }
+      }
+      if (url.pathname === "/assets/icon-512.png") {
+        const pngPath = path.join(assetsDir, "icon-512.png");
+        if (fs.existsSync(pngPath)) {
+          return serveStaticFile(pngPath);
+        }
+      }
+      if (url.pathname === "/manifest.webmanifest") {
+        const distManifest = path.join(distDir, "manifest.webmanifest");
+        if (fs.existsSync(distManifest)) {
+          return serveStaticFile(distManifest);
+        }
+        const pubManifest = path.join(PROJECT_ROOT, "client", "public", "manifest.webmanifest");
+        if (fs.existsSync(pubManifest)) {
+          return serveStaticFile(pubManifest);
         }
       }
 
