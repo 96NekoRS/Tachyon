@@ -43,6 +43,7 @@ export function App() {
           {activeTab === "models" && (
             <ModelsView
               models={store.models}
+              ngramFiles={store.ngramFiles}
               host={store.status?.host ?? null}
               settings={store.status?.settings ?? null}
               benchmark={store.benchmark}

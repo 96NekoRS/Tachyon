@@ -26,8 +26,10 @@ import type {
   HostLaunchConfig,
   HostProcessState,
   HuggingFaceFileItem,
+  LazyMode,
   OptimizationGoal,
   OptimizationResult,
+  PleNgramFileInfo,
   ServerLogEntry,
   VramBudgetMode,
 } from "@shared/types.ts";
@@ -65,8 +67,19 @@ function previewCommand(cfg: HostLaunchConfig | null): string {
   if (cfg.fitMode === "on" && cfg.fitTargetMiB > 0) parts.push(`--fit-target ${cfg.fitTargetMiB}`);
   if (cfg.moeOffloadMode === "all") parts.push("--cpu-moe");
   if (cfg.moeOffloadMode === "partial" && cfg.nCpuMoe > 0) parts.push(`--n-cpu-moe ${cfg.nCpuMoe}`);
-  if (cfg.mlock) parts.push("--mlock");
-  if (cfg.noMmap) parts.push("--no-mmap");
+
+  const pleTarget = cfg.pleNgramPath?.trim() || "";
+  const diskStreamPle = Boolean(pleTarget || cfg.pleOffloadToCpu) && cfg.lazyMode === "on";
+  if (cfg.mlock && !diskStreamPle) parts.push("--mlock");
+  if (cfg.noMmap && !diskStreamPle) parts.push("--no-mmap");
+  if (pleTarget) parts.push(`--ple "${pleTarget}"`);
+  if (cfg.pleOffloadToCpu || (pleTarget && cfg.pleOffloadToCpu !== false)) {
+    parts.push("-ot per_layer_token_embd=CPU");
+  }
+  if (pleTarget || cfg.pleOffloadToCpu || cfg.lazyMode !== "auto") {
+    parts.push(`--lazy-mode ${cfg.lazyMode}`);
+  }
+
   if (cfg.jinja) parts.push("--jinja");
   if (cfg.reasoningFormat !== "none") parts.push(`--reasoning-format ${cfg.reasoningFormat}`);
   if (cfg.mtpEnabled) {
@@ -94,8 +107,17 @@ function configsEqual(a: HostLaunchConfig | null, b: HostLaunchConfig | null | u
   return JSON.stringify({ ...a, port: 0 }) === JSON.stringify({ ...b, port: 0 });
 }
 
+function isPathInsideModelNgram(modelDir: string, filePath: string | null | undefined): boolean {
+  if (!filePath || !modelDir) return false;
+  const normModel = modelDir.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
+  const normFile = filePath.replace(/\\/g, "/").toLowerCase();
+  if (!normFile.startsWith(normModel)) return false;
+  return /^\/(ngrams?|engrams?|ple)\//i.test(normFile.slice(normModel.length));
+}
+
 export function ModelsView({
   models,
+  ngramFiles,
   host,
   settings,
   benchmark,
@@ -105,6 +127,7 @@ export function ModelsView({
   onRefreshAll,
 }: {
   models: GgufModelInfo[];
+  ngramFiles: PleNgramFileInfo[];
   host: HostProcessState | null;
   settings: AppSettings | null;
   benchmark: BenchmarkStatus | null;
@@ -135,6 +158,8 @@ export function ModelsView({
   // Add directory modal
   const [addDirOpen, setAddDirOpen] = useState(false);
   const [newDirInput, setNewDirInput] = useState("");
+  const [ngramDirOpen, setNgramDirOpen] = useState(false);
+  const [newNgramDirInput, setNewNgramDirInput] = useState("");
 
   // HF download modal
   const [hfOpen, setHfOpen] = useState(false);
@@ -160,6 +185,15 @@ export function ModelsView({
     [models, selectedPath]
   );
 
+  const orderedNgramFiles = useMemo(() => {
+    if (!selectedModel) return ngramFiles;
+    return [...ngramFiles].sort((a, b) => {
+      const aLocal = isPathInsideModelNgram(selectedModel.directory, a.path) ? 1 : 0;
+      const bLocal = isPathInsideModelNgram(selectedModel.directory, b.path) ? 1 : 0;
+      return bLocal - aLocal;
+    });
+  }, [ngramFiles, selectedModel?.directory]);
+
   useEffect(() => {
     if (!selectedModel) {
       setConfig(null);
@@ -171,10 +205,12 @@ export function ModelsView({
     }
 
     // Populate with active config, saved profile, or run analytical optimizer automatically
-    if (host?.activeConfig && host.activeConfig.modelPath === selectedModel.path) {
-      setConfig(host.activeConfig);
-    } else if (selectedModel.savedConfig) {
-      setConfig(selectedModel.savedConfig);
+    const initialCfg =
+      host?.activeConfig && host.activeConfig.modelPath === selectedModel.path
+        ? host.activeConfig
+        : selectedModel.savedConfig ?? null;
+    if (initialCfg) {
+      setConfig(initialCfg);
     }
 
     void api
@@ -183,13 +219,17 @@ export function ModelsView({
         goal,
         vramBudgetMode: vramMode,
         headroomMiB,
+        ...(initialCfg
+          ? {
+              pleNgramPath: initialCfg.pleNgramPath,
+              pleOffloadToCpu: initialCfg.pleOffloadToCpu,
+              lazyMode: initialCfg.lazyMode,
+            }
+          : {}),
       })
       .then((res) => {
         setOptResult(res);
-        if (
-          !(host?.activeConfig && host.activeConfig.modelPath === selectedModel.path) &&
-          !selectedModel.savedConfig
-        ) {
+        if (!initialCfg) {
           setConfig(res.config);
         }
       })
@@ -318,6 +358,36 @@ export function ModelsView({
     }
   };
 
+  const updatePleSettings = async (patch: {
+    pleNgramPath?: string | null;
+    pleOffloadToCpu?: boolean;
+    lazyMode?: LazyMode;
+  }) => {
+    if (!config || !selectedModel) return;
+    const nextLazy = patch.lazyMode ?? config.lazyMode;
+    const nextCfg: HostLaunchConfig = {
+      ...config,
+      ...patch,
+      mlock: nextLazy === "on" ? false : config.mlock,
+      noMmap: nextLazy === "on" ? false : config.noMmap,
+    };
+    setConfig(nextCfg);
+    try {
+      const res = await api.optimizeModel({
+        modelPath: selectedModel.path,
+        goal,
+        vramBudgetMode: vramMode,
+        headroomMiB,
+        pleNgramPath: nextCfg.pleNgramPath,
+        pleOffloadToCpu: nextCfg.pleOffloadToCpu,
+        lazyMode: nextCfg.lazyMode,
+      });
+      setOptResult(res);
+    } catch {
+      // ignore preview error
+    }
+  };
+
   const handleAddDirectory = async (e: React.FormEvent) => {
     e.preventDefault();
     const dir = newDirInput.trim();
@@ -326,6 +396,24 @@ export function ModelsView({
     await api.updateSettings({ modelDirs: nextDirs });
     setNewDirInput("");
     setAddDirOpen(false);
+    await onRefreshAll();
+  };
+
+  const handleAddNgramDirectory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const dir = newNgramDirInput.trim();
+    if (!dir || !settings) return;
+    const nextDirs = [...new Set([...(settings.ngramDirs ?? []), dir])];
+    await api.updateSettings({ ngramDirs: nextDirs });
+    setNewNgramDirInput("");
+    await onRefreshAll();
+  };
+
+  const handleRemoveNgramDirectory = async (dir: string) => {
+    if (!settings) return;
+    await api.updateSettings({
+      ngramDirs: (settings.ngramDirs ?? []).filter((d) => d !== dir),
+    });
     await onRefreshAll();
   };
 
@@ -386,6 +474,14 @@ export function ModelsView({
           >
             <FolderPlus className="h-3.5 w-3.5" />
             Add Folder
+          </button>
+          <button
+            type="button"
+            onClick={() => setNgramDirOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            N-gram Folder ({settings?.ngramDirs?.length ?? 0})
           </button>
           <button
             type="button"
@@ -523,6 +619,11 @@ export function ModelsView({
                           MTP
                         </span>
                       )}
+                      {m.usesPleNgram && (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">
+                          PLE N-gram
+                        </span>
+                      )}
                       {m.isMoe && (
                         <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-violet-300">
                           MoE {m.expertUsedCount}/{m.expertCount}
@@ -563,6 +664,12 @@ export function ModelsView({
                                 selectedModel.mtpSizeBytes
                               )})`
                             : `Sidecar MTP Available (${selectedModel.sidecarMtpPaths.length})`}
+                        </span>
+                      )}
+                      {(selectedModel.usesPleNgram || config.pleNgramPath) && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                          PLE N-gram
+                          {selectedModel.pleNgramSize > 0 ? ` (${selectedModel.pleNgramSize}-gram)` : ""}
                         </span>
                       )}
                     </div>
@@ -1131,18 +1238,20 @@ export function ModelsView({
                       <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
                         <input
                           type="checkbox"
+                          disabled={config.lazyMode === "on" && (Boolean(config.pleNgramPath) || config.pleOffloadToCpu)}
                           checked={config.mlock}
                           onChange={(e) => setConfig({ ...config, mlock: e.target.checked })}
-                          className="h-3.5 w-3.5 rounded accent-cyan-400"
+                          className="h-3.5 w-3.5 rounded accent-cyan-400 disabled:opacity-40"
                         />
                         <span>Lock RAM (--mlock)</span>
                       </label>
                       <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
                         <input
                           type="checkbox"
+                          disabled={config.lazyMode === "on" && (Boolean(config.pleNgramPath) || config.pleOffloadToCpu)}
                           checked={config.noMmap}
                           onChange={(e) => setConfig({ ...config, noMmap: e.target.checked })}
-                          className="h-3.5 w-3.5 rounded accent-cyan-400"
+                          className="h-3.5 w-3.5 rounded accent-cyan-400 disabled:opacity-40"
                         />
                         <span>Disable mmap (--no-mmap)</span>
                       </label>
@@ -1302,6 +1411,118 @@ export function ModelsView({
                 </div>
               </div>
 
+              {/* Per-Layer N-gram / PLE (--ple) Configuration */}
+              <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400" />
+                        Per-Layer N-gram Embedding (--ple) & Disk Streaming
+                      </h4>
+                      {isPathInsideModelNgram(selectedModel.directory, config.pleNgramPath) && (
+                        <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 ring-1 ring-emerald-500/30">
+                          Auto-detected in ./ngram/
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-slate-400">
+                      Load an external n-gram/engram GGUF via <code className="text-emerald-300">--ple</code> and keep it out of VRAM &amp; resident RAM with{" "}
+                      <code className="text-emerald-300">-ot per_layer_token_embd=CPU</code> +{" "}
+                      <code className="text-emerald-300">--lazy-mode on</code>.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setNgramDirOpen(true)}
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500/40"
+                  >
+                    Manage N-gram Folders
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 text-xs md:grid-cols-12">
+                  <div className="md:col-span-6">
+                    <label className="mb-1 block text-slate-400">
+                      Select N-gram GGUF from N-gram Folders
+                    </label>
+                    <select
+                      value={config.pleNgramPath ?? ""}
+                      onChange={(e) => {
+                        const val = e.target.value || null;
+                        void updatePleSettings({
+                          pleNgramPath: val,
+                          pleOffloadToCpu: val ? true : config.pleOffloadToCpu,
+                          lazyMode: val ? "on" : config.lazyMode,
+                        });
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                    >
+                      <option value="">None (use embedded PLE if present)</option>
+                      {orderedNgramFiles.map((f) => {
+                        const isLocal = isPathInsideModelNgram(selectedModel.directory, f.path);
+                        return (
+                          <option key={f.path} value={f.path}>
+                            {isLocal ? "[./ngram] " : ""}
+                            {f.name} ({f.quantType} · {formatBytes(f.fileSizeBytes)})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </div>
+
+                  <div className="md:col-span-3">
+                    <label className="mb-1 block text-slate-400">
+                      Disk Streaming (--lazy-mode)
+                    </label>
+                    <select
+                      value={config.lazyMode}
+                      onChange={(e) =>
+                        void updatePleSettings({ lazyMode: e.target.value as LazyMode })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                    >
+                      <option value="on">on (disk-stream, 0 RAM/VRAM)</option>
+                      <option value="auto">auto (&gt;4 GiB tensors)</option>
+                      <option value="off">off (load resident)</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-end pb-1 md:col-span-3">
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={config.pleOffloadToCpu}
+                        onChange={(e) =>
+                          void updatePleSettings({ pleOffloadToCpu: e.target.checked })
+                        }
+                        className="h-4 w-4 rounded accent-emerald-400"
+                      />
+                      <span>Keep off VRAM (-ot CPU)</span>
+                    </label>
+                  </div>
+
+                  <div className="md:col-span-12">
+                    <label className="mb-1 block text-slate-400">
+                      Custom --ple File or Folder Path
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Optional path to external n-gram/engram GGUF or folder..."
+                      value={config.pleNgramPath ?? ""}
+                      onChange={(e) =>
+                        void updatePleSettings({
+                          pleNgramPath: e.target.value.trim() || null,
+                          pleOffloadToCpu: e.target.value.trim() ? true : config.pleOffloadToCpu,
+                          lazyMode: e.target.value.trim() ? "on" : config.lazyMode,
+                        })
+                      }
+                      className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 placeholder-slate-500"
+                    />
+                  </div>
+                </div>
+              </div>
+
               {/* Command Preview & Live Logs */}
               <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
                 <div className="mb-2 flex items-center justify-between">
@@ -1391,6 +1612,72 @@ export function ModelsView({
         </div>
       )}
 
+      {/* N-gram Folders Modal */}
+      {ngramDirOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-lg rounded-xl border border-slate-700 bg-[#0e131d] p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">N-gram / PLE Folders (--ple)</h3>
+              <button type="button" onClick={() => setNgramDirOpen(false)}>
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <p className="mb-3 text-xs text-slate-400">
+              GGUF files inside configured N-gram folders are paired automatically as external{" "}
+              <code className="text-emerald-300">--ple</code> tables and kept off VRAM &amp; RAM via{" "}
+              <code className="text-emerald-300">--lazy-mode on</code>.
+            </p>
+            <div className="mb-3 max-h-40 space-y-1.5 overflow-y-auto">
+              {(settings?.ngramDirs ?? []).length === 0 ? (
+                <div className="rounded border border-dashed border-slate-800 p-3 text-center text-xs text-slate-500">
+                  No N-gram folders configured.
+                </div>
+              ) : (
+                (settings?.ngramDirs ?? []).map((dir) => (
+                  <div
+                    key={dir}
+                    className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#080a0f] px-3 py-2 text-xs"
+                  >
+                    <span className="truncate font-mono text-slate-200">{dir}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveNgramDirectory(dir)}
+                      className="ml-2 text-slate-400 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+            <form onSubmit={handleAddNgramDirectory} className="flex gap-2">
+              <input
+                type="text"
+                value={newNgramDirInput}
+                onChange={(e) => setNewNgramDirInput(e.target.value)}
+                placeholder="e.g. C:\models\ngram"
+                className="flex-1 rounded-lg border border-slate-700 bg-[#080a0f] px-3 py-2 font-mono text-xs text-slate-100"
+              />
+              <button
+                type="submit"
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                Add &amp; Scan
+              </button>
+            </form>
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setNgramDirOpen(false)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Download HuggingFace GGUF Modal */}
       {hfOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
@@ -1461,6 +1748,11 @@ export function ModelsView({
                         {f.isMtpSidecar && (
                           <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
                             MTP Sidecar
+                          </span>
+                        )}
+                        {f.isPleNgram && (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                            PLE N-gram
                           </span>
                         )}
                       </span>

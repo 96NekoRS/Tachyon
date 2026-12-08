@@ -11,6 +11,7 @@ import type {
 import {
   getDataDir,
   getDefaultModelsDir,
+  getDefaultNgramDir,
   getEnvHostPort,
   getEnvInternalPort,
 } from "../config.ts";
@@ -21,6 +22,7 @@ let currentDbPath: string | null = null;
 function defaultSettings(): AppSettings {
   return {
     modelDirs: [getDefaultModelsDir()],
+    ngramDirs: [getDefaultNgramDir()],
     customLlamaServerPath: process.env.LLAMA_SERVER_PATH || null,
     hostPort: getEnvHostPort() ?? 8080,
     internalPort: getEnvInternalPort() ?? 8081,
@@ -128,6 +130,9 @@ export function getSettings(): AppSettings {
           Array.isArray(parsed.modelDirs) && parsed.modelDirs.length > 0
             ? parsed.modelDirs
             : defaults.modelDirs,
+        ngramDirs: Array.isArray(parsed.ngramDirs)
+          ? parsed.ngramDirs
+          : defaults.ngramDirs,
       };
     } catch {
       merged = defaults;
@@ -156,6 +161,10 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
       patch.modelDirs !== undefined
         ? patch.modelDirs.map((d) => path.resolve(d)).filter(Boolean)
         : current.modelDirs,
+    ngramDirs:
+      patch.ngramDirs !== undefined
+        ? patch.ngramDirs.map((d) => path.resolve(d)).filter(Boolean)
+        : current.ngramDirs,
   };
   if (next.modelDirs.length === 0) {
     next.modelDirs = [getDefaultModelsDir()];
@@ -344,6 +353,7 @@ export function getModelProfile(modelPath: string): {
   config: HostLaunchConfig;
   benchmark: BenchmarkCandidateResult[] | null;
   updatedAt: number;
+  hasExplicitPleSetting: boolean;
 } | null {
   const database = getDb();
   const normalized = path.resolve(modelPath);
@@ -357,12 +367,23 @@ export function getModelProfile(modelPath: string): {
 
   if (!row) return null;
   try {
+    const parsedConfig = JSON.parse(row.config_json) as HostLaunchConfig;
+    const hasExplicitPleSetting = Object.prototype.hasOwnProperty.call(
+      parsedConfig,
+      "pleNgramPath"
+    );
     return {
-      config: JSON.parse(row.config_json) as HostLaunchConfig,
+      config: {
+        ...parsedConfig,
+        pleNgramPath: parsedConfig.pleNgramPath ?? null,
+        pleOffloadToCpu: parsedConfig.pleOffloadToCpu ?? false,
+        lazyMode: parsedConfig.lazyMode ?? "auto",
+      },
       benchmark: row.benchmark_json
         ? (JSON.parse(row.benchmark_json) as BenchmarkCandidateResult[])
         : null,
       updatedAt: row.updated_at,
+      hasExplicitPleSetting,
     };
   } catch {
     return null;

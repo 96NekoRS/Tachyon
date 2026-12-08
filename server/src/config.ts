@@ -27,6 +27,14 @@ export function getDefaultModelsDir(): string {
   return dir;
 }
 
+export function getDefaultNgramDir(): string {
+  const dir = process.env.LLAMA_HOST_NGRAM_DIR
+    ? path.resolve(process.env.LLAMA_HOST_NGRAM_DIR)
+    : path.join(getDefaultModelsDir(), "ngram");
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 export function getClientDistDir(): string {
   return path.join(PROJECT_ROOT, "client", "dist");
 }

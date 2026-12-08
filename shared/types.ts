@@ -169,6 +169,19 @@ export interface DownloadProgress {
   error?: string;
 }
 
+export type LazyMode = "on" | "auto" | "off";
+
+export interface PleNgramFileInfo {
+  path: string;
+  name: string;
+  directory: string;
+  quantType: string;
+  fileSizeBytes: number;
+  architecture: string;
+  hasPerLayerEmbdTensor: boolean;
+  modifiedAt: number;
+}
+
 export interface GgufModelInfo {
   id: string;
   name: string;
@@ -200,6 +213,12 @@ export interface GgufModelInfo {
   nonLayerBytes: number;
   isSidecarMtpFile: boolean;
   sidecarMtpPaths: string[];
+  usesPleNgram: boolean;
+  pleEmbedded: boolean;
+  pleNgramSize: number;
+  pleSizeBytes: number;
+  isPleNgramFile: boolean;
+  pleNgramPaths: string[];
   modifiedAt: number;
   savedConfig?: HostLaunchConfig | null;
   savedProfileUpdatedAt?: number | null;
@@ -242,6 +261,9 @@ export interface HostLaunchConfig {
   mtpDraftGpuLayers: "all" | "auto" | number;
   jinja: boolean;
   reasoningFormat: ReasoningFormatMode;
+  pleNgramPath: string | null;
+  pleOffloadToCpu: boolean;
+  lazyMode: LazyMode;
   extraArgs: string[];
 }
 
@@ -254,6 +276,7 @@ export interface VramBreakdown {
   mtpHeadMiB: number;
   computeBufferMiB: number;
   headroomMiB: number;
+  pleDiskStreamedMiB: number;
   totalEstimatedMiB: number;
   budgetMiB: number;
   availableVramMiB: number;
@@ -268,6 +291,9 @@ export interface OptimizationRequest {
   headroomMiB?: number;
   enableMtpIfSupported?: boolean;
   preferredContext?: number;
+  pleNgramPath?: string | null;
+  pleOffloadToCpu?: boolean;
+  lazyMode?: LazyMode;
 }
 
 export interface OptimizationResult {
@@ -331,6 +357,7 @@ export interface ServerLogEntry {
 
 export interface AppSettings {
   modelDirs: string[];
+  ngramDirs: string[];
   customLlamaServerPath: string | null;
   hostPort: number;
   internalPort: number;
@@ -354,6 +381,7 @@ export interface HuggingFaceFileItem {
   path: string;
   size: number;
   isMtpSidecar: boolean;
+  isPleNgram?: boolean;
   isPrimarySplit: boolean;
   shardGroup?: string;
 }

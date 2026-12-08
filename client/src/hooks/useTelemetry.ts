@@ -4,6 +4,7 @@ import type {
   DownloadProgress,
   GgufModelInfo,
   HostStatusResponse,
+  PleNgramFileInfo,
   RequestLogEntry,
   ServerLogEntry,
   TelemetrySample,
@@ -21,6 +22,7 @@ export interface TelemetryStore {
   recentRequests: RequestLogEntry[];
   totals: TokenTotals;
   models: GgufModelInfo[];
+  ngramFiles: PleNgramFileInfo[];
   logs: ServerLogEntry[];
   downloads: Record<string, DownloadProgress>;
   benchmark: BenchmarkStatus | null;
@@ -45,6 +47,7 @@ export function useTelemetry(): TelemetryStore {
   const [recentRequests, setRecentRequests] = useState<RequestLogEntry[]>([]);
   const [totals, setTotals] = useState<TokenTotals>(EMPTY_TOTALS);
   const [models, setModels] = useState<GgufModelInfo[]>([]);
+  const [ngramFiles, setNgramFiles] = useState<PleNgramFileInfo[]>([]);
   const [logs, setLogs] = useState<ServerLogEntry[]>([]);
   const [downloads, setDownloads] = useState<Record<string, DownloadProgress>>({});
   const [benchmark, setBenchmark] = useState<BenchmarkStatus | null>(null);
@@ -67,6 +70,7 @@ export function useTelemetry(): TelemetryStore {
     try {
       const res = await api.getModels();
       setModels(res.models);
+      setNgramFiles(res.ngramFiles ?? []);
     } catch {
       // ignore
     }
@@ -86,6 +90,7 @@ export function useTelemetry(): TelemetryStore {
       setRecentRequests(hist.recentRequests);
       setTotals(hist.totals);
       setModels(mdls.models);
+      setNgramFiles(mdls.ngramFiles ?? []);
       setLogs(logRes.logs);
       const dlMap: Record<string, DownloadProgress> = {};
       for (const d of st.downloads) dlMap[d.id] = d;
@@ -206,6 +211,7 @@ export function useTelemetry(): TelemetryStore {
     recentRequests,
     totals,
     models,
+    ngramFiles,
     logs,
     downloads,
     benchmark,

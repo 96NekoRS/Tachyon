@@ -1,6 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { GgufModelInfo } from "../../../shared/types.ts";
+import type {
+  GgufModelInfo,
+  HostLaunchConfig,
+  PleNgramFileInfo,
+} from "../../../shared/types.ts";
 import { getModelProfile } from "../db/database.ts";
 import { inspectGgufModel } from "./parser.ts";
 
@@ -12,9 +16,15 @@ interface CachedEntry {
 
 const modelCache = new Map<string, CachedEntry>();
 
-const SPLIT_RE = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/i;
+const SPLIT_RE = /^(.*)-(\d{5})-of-(\d{5})\.(gguf|gguf_file)$/i;
+const NGRAM_FOLDER_NAMES = ["ngram", "ngrams", "engram", "engrams", "ple"];
 
-function walkGgufFiles(dir: string, depth = 0, maxDepth = 4, out: string[] = []): string[] {
+function isGgufFilename(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".gguf") || lower.endsWith(".gguf_file");
+}
+
+function walkGgufFiles(dir: string, depth = 0, maxDepth = 8, out: string[] = []): string[] {
   if (depth > maxDepth || !fs.existsSync(dir)) return out;
   let entries: fs.Dirent[];
   try {
@@ -29,18 +39,150 @@ function walkGgufFiles(dir: string, depth = 0, maxDepth = 4, out: string[] = [])
       if (!entry.name.startsWith(".") && entry.name !== "node_modules") {
         walkGgufFiles(full, depth + 1, maxDepth, out);
       }
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".gguf")) {
+    } else if (entry.isFile() && isGgufFilename(entry.name)) {
       out.push(path.resolve(full));
     }
   }
   return out;
 }
 
-export function scanModelDirectories(dirs: string[]): GgufModelInfo[] {
+export function isLocalModelNgram(modelDir: string, ngramPath: string): boolean {
+  const normModelDir = path.resolve(modelDir).toLowerCase();
+  const normNgramDir = path.dirname(path.resolve(ngramPath)).toLowerCase();
+  for (const sub of NGRAM_FOLDER_NAMES) {
+    const candidate = path.join(normModelDir, sub);
+    if (normNgramDir === candidate || normNgramDir.startsWith(candidate + path.sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findLocalNgramFiles(modelDir: string): string[] {
+  const resolvedDir = path.resolve(modelDir);
+  const found = new Set<string>();
+  for (const sub of NGRAM_FOLDER_NAMES) {
+    const candidate = path.join(resolvedDir, sub);
+    if (fs.existsSync(candidate)) {
+      for (const file of walkGgufFiles(candidate, 0, 2)) {
+        found.add(file);
+      }
+    }
+  }
+  return [...found].sort();
+}
+
+function isInsideNgramFolder(filePath: string, normalizedNgramDirs: string[]): boolean {
+  const resolved = path.resolve(filePath).toLowerCase();
+  const dir = path.dirname(resolved);
+  for (const ngDir of normalizedNgramDirs) {
+    if (dir === ngDir || dir.startsWith(ngDir + path.sep)) {
+      return true;
+    }
+  }
+  const segments = dir.split(path.sep);
+  return segments.some((seg) => NGRAM_FOLDER_NAMES.includes(seg));
+}
+
+function rankNgramFilesForModel(model: GgufModelInfo, ngramFiles: PleNgramFileInfo[]): string[] {
+  if (model.architecture.toLowerCase() === "clip") {
+    return [];
+  }
+
+  const modelTokens = new Set(
+    `${model.id} ${model.name}`
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2)
+  );
+  const modelDirLower = model.directory.toLowerCase();
+
+  const scored = ngramFiles.map((n) => {
+    let score = 0;
+    const nDirLower = n.directory.toLowerCase();
+    if (isLocalModelNgram(model.directory, n.path)) {
+      score += 200;
+    } else if (nDirLower === modelDirLower || nDirLower.startsWith(modelDirLower + path.sep)) {
+      score += 100;
+    }
+    if (n.architecture !== "unknown" && n.architecture === model.architecture) {
+      score += 50;
+    }
+    const nTokens = n.name
+      .toLowerCase()
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 2);
+    for (const t of nTokens) {
+      if (modelTokens.has(t)) score += 20;
+    }
+    if (n.hasPerLayerEmbdTensor) score += 5;
+    return { path: n.path, score, modifiedAt: n.modifiedAt };
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return b.modifiedAt - a.modifiedAt;
+  });
+
+  return scored.map((s) => s.path);
+}
+
+function hydrateProfileWithLocalPle(
+  model: GgufModelInfo,
+  profile: ReturnType<typeof getModelProfile>
+): HostLaunchConfig | null {
+  if (!profile) return null;
+  const localPle =
+    model.pleNgramPaths.find((p) => isLocalModelNgram(model.directory, p)) ?? null;
+  const fallbackRequiredPle =
+    model.usesPleNgram && !model.pleEmbedded ? model.pleNgramPaths[0] ?? null : null;
+  const preferredPle = localPle ?? fallbackRequiredPle;
+
+  if (
+    preferredPle &&
+    (!profile.hasExplicitPleSetting ||
+      (model.usesPleNgram && !model.pleEmbedded && !profile.config.pleNgramPath))
+  ) {
+    return {
+      ...profile.config,
+      pleNgramPath: preferredPle,
+      pleOffloadToCpu: true,
+      lazyMode: "on",
+      mlock: false,
+      noMmap: false,
+    };
+  }
+  return profile.config;
+}
+
+export function scanModelLibrary(
+  dirs: string[],
+  ngramDirs: string[] = []
+): { models: GgufModelInfo[]; ngramFiles: PleNgramFileInfo[] } {
+  const scanRoots = new Set<string>();
+  for (const dir of [...dirs, ...ngramDirs]) {
+    if (!dir) continue;
+    const resolved = path.resolve(dir);
+    scanRoots.add(resolved);
+    for (const sub of NGRAM_FOLDER_NAMES) {
+      const sibling = path.join(path.dirname(resolved), sub);
+      if (fs.existsSync(sibling)) scanRoots.add(path.resolve(sibling));
+      const child = path.join(resolved, sub);
+      if (fs.existsSync(child)) scanRoots.add(path.resolve(child));
+    }
+  }
+
   const allFilesSet = new Set<string>();
-  for (const dir of dirs) {
-    for (const file of walkGgufFiles(path.resolve(dir))) {
+  for (const root of scanRoots) {
+    for (const file of walkGgufFiles(root)) {
       allFilesSet.add(file);
+    }
+  }
+
+  // Ensure <modelDir>/ngram/ subfolders alongside every discovered file are included
+  for (const discovered of [...allFilesSet]) {
+    for (const localNg of findLocalNgramFiles(path.dirname(discovered))) {
+      allFilesSet.add(localNg);
     }
   }
 
@@ -75,9 +217,13 @@ export function scanModelDirectories(dirs: string[]): GgufModelInfo[] {
     });
   }
 
-  // First pass: parse headers with caching
-  const parsed: GgufModelInfo[] = [];
+  const normalizedNgramDirs = ngramDirs.filter(Boolean).map((d) => path.resolve(d).toLowerCase());
+  const sidecarsByDir = new Map<string, string[]>();
+  const ngramFiles: PleNgramFileInfo[] = [];
+  const mainParsed: GgufModelInfo[] = [];
+
   for (const group of modelGroups) {
+    const inNgramFolder = isInsideNgramFolder(group.primary, normalizedNgramDirs);
     try {
       const stat = fs.statSync(group.primary);
       const cached = modelCache.get(group.primary);
@@ -92,31 +238,68 @@ export function scanModelDirectories(dirs: string[]): GgufModelInfo[] {
           info,
         });
       }
-      parsed.push(info);
+
+      if (info.isSidecarMtpFile) {
+        const list = sidecarsByDir.get(info.directory) ?? [];
+        list.push(info.path);
+        sidecarsByDir.set(info.directory, list);
+        continue;
+      }
+
+      if (inNgramFolder || info.isPleNgramFile) {
+        ngramFiles.push({
+          path: info.path,
+          name: path.basename(info.path),
+          directory: info.directory,
+          quantType: info.quantType,
+          fileSizeBytes: info.fileSizeBytes,
+          architecture: info.architecture,
+          hasPerLayerEmbdTensor: info.pleSizeBytes > 0,
+          modifiedAt: info.modifiedAt,
+        });
+        continue;
+      }
+
+      mainParsed.push(info);
     } catch (err) {
-      console.warn(`[gguf] Skipping unreadable GGUF '${group.primary}':`, (err as Error).message);
+      if (inNgramFolder) {
+        try {
+          const stat = fs.statSync(group.primary);
+          ngramFiles.push({
+            path: path.resolve(group.primary),
+            name: path.basename(group.primary),
+            directory: path.dirname(path.resolve(group.primary)),
+            quantType: "UNKNOWN",
+            fileSizeBytes: stat.size,
+            architecture: "unknown",
+            hasPerLayerEmbdTensor: false,
+            modifiedAt: stat.mtimeMs,
+          });
+        } catch {
+          // ignore un-stat-able file
+        }
+      } else {
+        console.warn(`[gguf] Skipping unreadable GGUF '${group.primary}':`, (err as Error).message);
+      }
     }
   }
 
-  // Pair standalone MTP sidecars in the same directory with main models
-  const sidecarsByDir = new Map<string, string[]>();
-  for (const m of parsed) {
-    if (m.isSidecarMtpFile) {
-      const list = sidecarsByDir.get(m.directory) ?? [];
-      list.push(m.path);
-      sidecarsByDir.set(m.directory, list);
-    }
-  }
+  ngramFiles.sort((a, b) => b.modifiedAt - a.modifiedAt);
 
   const models: GgufModelInfo[] = [];
-  for (const m of parsed) {
-    if (m.isSidecarMtpFile) continue;
+  for (const m of mainParsed) {
     const sidecars = sidecarsByDir.get(m.directory) ?? [];
-    const profile = getModelProfile(m.path);
-    models.push({
+    const rankedPle = rankNgramFilesForModel(m, ngramFiles);
+    const enriched: GgufModelInfo = {
       ...m,
       sidecarMtpPaths: sidecars,
-      savedConfig: profile?.config ?? null,
+      pleNgramPaths: rankedPle,
+    };
+    const profile = getModelProfile(m.path);
+    const hydratedConfig = hydrateProfileWithLocalPle(enriched, profile);
+    models.push({
+      ...enriched,
+      savedConfig: hydratedConfig,
       savedProfileUpdatedAt: profile?.updatedAt ?? null,
       lastBenchmark: profile?.benchmark ?? null,
     });
@@ -127,32 +310,41 @@ export function scanModelDirectories(dirs: string[]): GgufModelInfo[] {
     return b.modifiedAt - a.modifiedAt;
   });
 
-  return models;
+  return { models, ngramFiles };
+}
+
+export function scanModelDirectories(dirs: string[], ngramDirs: string[] = []): GgufModelInfo[] {
+  return scanModelLibrary(dirs, ngramDirs).models;
 }
 
 export function hydrateModelProfiles(models: GgufModelInfo[]): GgufModelInfo[] {
   return models.map((m) => {
     const profile = getModelProfile(m.path);
+    const hydratedConfig = hydrateProfileWithLocalPle(m, profile);
     return {
       ...m,
-      savedConfig: profile?.config ?? null,
+      savedConfig: hydratedConfig,
       savedProfileUpdatedAt: profile?.updatedAt ?? null,
       lastBenchmark: profile?.benchmark ?? null,
     };
   });
 }
 
-export function getSingleModelInfo(modelPath: string, scanDirs?: string[]): GgufModelInfo | null {
+export function getSingleModelInfo(
+  modelPath: string,
+  scanDirs?: string[],
+  ngramDirs?: string[]
+): GgufModelInfo | null {
   const resolved = path.resolve(modelPath);
   if (!fs.existsSync(resolved)) return null;
 
   if (scanDirs && scanDirs.length > 0) {
-    const all = scanModelDirectories(scanDirs);
+    const all = scanModelDirectories(scanDirs, ngramDirs);
     const match = all.find((m) => m.path === resolved);
     if (match) return match;
   }
 
   const dir = path.dirname(resolved);
-  const allInDir = scanModelDirectories([dir]);
+  const allInDir = scanModelDirectories([dir], ngramDirs);
   return allInDir.find((m) => m.path === resolved) ?? inspectGgufModel(resolved);
 }

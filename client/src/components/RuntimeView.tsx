@@ -38,6 +38,7 @@ export function RuntimeView({
   const [customPath, setCustomPath] = useState(settings?.customLlamaServerPath ?? "");
   const [apiKey, setApiKey] = useState(settings?.apiKey ?? "");
   const [newDir, setNewDir] = useState("");
+  const [newNgramDir, setNewNgramDir] = useState("");
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
@@ -108,6 +109,20 @@ export function RuntimeView({
     if (!settings) return;
     await handleSaveSettings({
       modelDirs: settings.modelDirs.filter((d) => d !== dir),
+    });
+  };
+
+  const addNgramDir = async () => {
+    const dir = newNgramDir.trim();
+    if (!dir || !settings) return;
+    setNewNgramDir("");
+    await handleSaveSettings({ ngramDirs: [...new Set([...(settings.ngramDirs ?? []), dir])] });
+  };
+
+  const removeNgramDir = async (dir: string) => {
+    if (!settings) return;
+    await handleSaveSettings({
+      ngramDirs: (settings.ngramDirs ?? []).filter((d) => d !== dir),
     });
   };
 
@@ -360,6 +375,46 @@ export function RuntimeView({
             >
               Add
             </button>
+          </div>
+
+          <div className="border-t border-slate-800/80 pt-3">
+            <h4 className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-200">
+              <FolderOpen className="h-3.5 w-3.5 text-emerald-400" />
+              N-gram / PLE Folders (--ple)
+            </h4>
+            <div className="space-y-1.5">
+              {(settings?.ngramDirs ?? []).map((dir) => (
+                <div
+                  key={dir}
+                  className="flex items-center justify-between rounded-lg border border-slate-800 bg-[#080a0f] px-3 py-2 text-xs"
+                >
+                  <span className="truncate font-mono text-slate-200">{dir}</span>
+                  <button
+                    type="button"
+                    onClick={() => removeNgramDir(dir)}
+                    className="ml-2 text-slate-500 hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+            <div className="mt-2 flex gap-2">
+              <input
+                type="text"
+                value={newNgramDir}
+                onChange={(e) => setNewNgramDir(e.target.value)}
+                placeholder="Add folder containing PLE / n-gram GGUFs..."
+                className="flex-1 rounded-lg border border-slate-700 bg-[#080a0f] px-3 py-1.5 font-mono text-xs text-slate-100"
+              />
+              <button
+                type="button"
+                onClick={addNgramDir}
+                className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-700"
+              >
+                Add
+              </button>
+            </div>
           </div>
         </div>
 

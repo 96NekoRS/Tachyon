@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { inspectGgufModel } from "../server/src/gguf/parser.ts";
-import { scanModelDirectories } from "../server/src/gguf/scanner.ts";
+import { scanModelDirectories, scanModelLibrary } from "../server/src/gguf/scanner.ts";
 
 type KvEntry =
   | { key: string; type: "uint32"; value: number }
@@ -197,5 +197,89 @@ describe("GGUF binary parser & scanner", () => {
     expect(scanned[0].shardCount).toBe(2);
     expect(scanned[0].isQwen4).toBe(false);
     expect(scanned[0].sidecarMtpPaths).toEqual([path.resolve(sidecar)]);
+  });
+
+  test("detects embedded per_layer_token_embd separately from nonLayerBytes and discovers n-gram folder files", () => {
+    const dir = makeTempDir();
+    const modelsDir = path.join(dir, "models");
+    const ngramDir = path.join(dir, "ngram-store");
+    fs.mkdirSync(modelsDir, { recursive: true });
+    fs.mkdirSync(ngramDir, { recursive: true });
+
+    const modelPath = path.join(modelsDir, "Qwen4-35B-A3B-Q4_K_M.gguf");
+    const externalPlePath = path.join(ngramDir, "Qwen4-35B-A3B-engram-Q8_0.gguf");
+
+    fs.writeFileSync(
+      modelPath,
+      buildSyntheticGguf(
+        [
+          { key: "general.architecture", type: "string", value: "qwen4exp" },
+          { key: "qwen4exp.block_count", type: "uint32", value: 40 },
+          { key: "qwen4exp.ple.ngram_size", type: "uint32", value: 3 },
+        ],
+        [
+          { name: "token_embd.weight", dims: [2048, 151936], byteSize: 4096 },
+          { name: "per_layer_token_embd.weight", dims: [256, 500000], byteSize: 65536 },
+          { name: "blk.0.attn_q.weight", dims: [2048, 2048], byteSize: 2048 },
+        ]
+      )
+    );
+
+    fs.writeFileSync(
+      externalPlePath,
+      buildSyntheticGguf(
+        [{ key: "general.architecture", type: "string", value: "qwen4exp" }],
+        [{ name: "per_layer_token_embd.weight", dims: [256, 500000], byteSize: 131072 }]
+      )
+    );
+
+    const parsed = inspectGgufModel(modelPath);
+    expect(parsed.usesPleNgram).toBe(true);
+    expect(parsed.pleEmbedded).toBe(true);
+    expect(parsed.pleNgramSize).toBe(3);
+    expect(parsed.pleSizeBytes).toBe(65536);
+    expect(parsed.nonLayerBytes).toBe(4096);
+
+    const library = scanModelLibrary([modelsDir], [ngramDir]);
+    expect(library.models.length).toBe(1);
+    expect(library.ngramFiles.length).toBe(1);
+    expect(library.ngramFiles[0].path).toBe(path.resolve(externalPlePath));
+    expect(library.ngramFiles[0].hasPerLayerEmbdTensor).toBe(true);
+    expect(library.models[0].pleNgramPaths).toEqual([path.resolve(externalPlePath)]);
+  });
+
+  test("auto-discovers <modelDir>/ngram/ at deep paths with zero ngramDirs configured", () => {
+    const root = makeTempDir();
+    const deepModelDir = path.join(root, "org", "repo", "quant", "v2", "nested");
+    const localNgramDir = path.join(deepModelDir, "ngram");
+    fs.mkdirSync(localNgramDir, { recursive: true });
+
+    const deepModelPath = path.join(deepModelDir, "Qwen4-Deep-Q4_K_M.gguf");
+    const localNgramPath = path.join(localNgramDir, "Qwen4-Deep-ngram-Q8_0.gguf");
+
+    fs.writeFileSync(
+      deepModelPath,
+      buildSyntheticGguf(
+        [
+          { key: "general.architecture", type: "string", value: "qwen4exp" },
+          { key: "qwen4exp.block_count", type: "uint32", value: 40 },
+          { key: "qwen4exp.ple.ngram_size", type: "uint32", value: 3 },
+        ],
+        [{ name: "blk.0.attn_q.weight", dims: [2048, 2048], byteSize: 2048 }]
+      )
+    );
+    fs.writeFileSync(
+      localNgramPath,
+      buildSyntheticGguf(
+        [{ key: "general.architecture", type: "string", value: "unknown" }],
+        [{ name: "per_layer_token_embd.weight", dims: [256, 1000], byteSize: 32768 }]
+      )
+    );
+
+    const library = scanModelLibrary([root], []);
+    expect(library.models.length).toBe(1);
+    expect(library.ngramFiles.length).toBe(1);
+    expect(library.ngramFiles[0].path).toBe(path.resolve(localNgramPath));
+    expect(library.models[0].pleNgramPaths[0]).toBe(path.resolve(localNgramPath));
   });
 });

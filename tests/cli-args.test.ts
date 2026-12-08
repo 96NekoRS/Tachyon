@@ -1,6 +1,16 @@
-import { describe, expect, test } from "bun:test";
-import type { HostLaunchConfig } from "../shared/types.ts";
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { GgufModelInfo, HostLaunchConfig } from "../shared/types.ts";
 import { buildLlamaServerArgs } from "../server/src/runtime/process.ts";
+
+const tempDirs: string[] = [];
+afterAll(() => {
+  for (const d of tempDirs) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
 
 function baseConfig(overrides: Partial<HostLaunchConfig> = {}): HostLaunchConfig {
   return {
@@ -33,6 +43,9 @@ function baseConfig(overrides: Partial<HostLaunchConfig> = {}): HostLaunchConfig
     mtpDraftGpuLayers: "all",
     jinja: true,
     reasoningFormat: "auto",
+    pleNgramPath: null,
+    pleOffloadToCpu: false,
+    lazyMode: "auto",
     extraArgs: [],
     ...overrides,
   };
@@ -76,5 +89,103 @@ describe("llama-server CLI flag generator", () => {
     expect(joined).toContain("--spec-draft-ngl all");
     expect(args).toContain("--cpu-moe");
     expect(args).not.toContain("--n-cpu-moe");
+  });
+
+  test("emits --ple, -ot per_layer_token_embd=CPU, --lazy-mode on and suppresses --no-mmap/--mlock", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-ple-cli-"));
+    tempDirs.push(dir);
+    const ngramFile = path.join(dir, "qwen4-engram-Q8_0.gguf");
+    fs.writeFileSync(ngramFile, Buffer.alloc(16));
+
+    // Passing explicit n-gram file path
+    const argsFile = buildLlamaServerArgs(
+      baseConfig({
+        pleNgramPath: ngramFile,
+        pleOffloadToCpu: true,
+        lazyMode: "on",
+        mlock: true,
+        noMmap: true,
+      })
+    );
+    expect(argsFile).toContain("--ple");
+    expect(argsFile[argsFile.indexOf("--ple") + 1]).toBe(ngramFile);
+    expect(argsFile).toContain("-ot");
+    expect(argsFile[argsFile.indexOf("-ot") + 1]).toBe("per_layer_token_embd=CPU");
+    expect(argsFile).toContain("--lazy-mode");
+    expect(argsFile[argsFile.indexOf("--lazy-mode") + 1]).toBe("on");
+    expect(argsFile).not.toContain("--mlock");
+    expect(argsFile).not.toContain("--no-mmap");
+
+    // Passing n-gram folder resolves files inside it
+    const argsDir = buildLlamaServerArgs(
+      baseConfig({
+        pleNgramPath: dir,
+        pleOffloadToCpu: true,
+        lazyMode: "on",
+      })
+    );
+    expect(argsDir[argsDir.indexOf("--ple") + 1]).toBe(ngramFile);
+  });
+
+  test("auto-falls back to modelInfo.pleNgramPaths[0] when usesPleNgram && !pleEmbedded even if config.pleNgramPath is null", () => {
+    const ngramFile = "D:\\models\\qwen4\\ngram\\Qwen4-ngram-Q8_0.gguf";
+    const modelInfo = {
+      id: "Qwen4-35B-A3B",
+      name: "Qwen4-35B-A3B",
+      path: "D:\\models\\qwen4\\Qwen4-35B-A3B.gguf",
+      directory: "D:\\models\\qwen4",
+      architecture: "qwen4exp",
+      isQwen4: true,
+      quantType: "IQ3_XXS",
+      fileSizeBytes: 15e9,
+      shardCount: 1,
+      blockCount: 40,
+      contextLength: 262144,
+      embeddingLength: 2048,
+      headCount: 16,
+      headCountKv: 4,
+      headDimK: 128,
+      headDimV: 128,
+      recurrentLayerCount: 30,
+      fullAttentionLayerCount: 10,
+      isMoe: true,
+      expertCount: 128,
+      expertUsedCount: 8,
+      mtpEmbedded: true,
+      nextnPredictLayers: 1,
+      mtpTensorCount: 4,
+      mtpSizeBytes: 5e8,
+      perLayerAvgBytes: 3e8,
+      moeExpertLayerBytes: 2e8,
+      nonLayerBytes: 2e8,
+      isSidecarMtpFile: false,
+      sidecarMtpPaths: [],
+      usesPleNgram: true,
+      pleEmbedded: false,
+      pleNgramSize: 3,
+      pleSizeBytes: 0,
+      isPleNgramFile: false,
+      pleNgramPaths: [ngramFile],
+      modifiedAt: Date.now(),
+    } satisfies GgufModelInfo;
+
+    const args = buildLlamaServerArgs(
+      baseConfig({
+        pleNgramPath: null,
+        pleOffloadToCpu: false,
+        lazyMode: "auto",
+        mlock: true,
+        noMmap: true,
+      }),
+      modelInfo
+    );
+    expect(args).toContain("--ple");
+    expect(args[args.indexOf("--ple") + 1]).toBe(ngramFile);
+    expect(args).toContain("-ot");
+    expect(args[args.indexOf("-ot") + 1]).toBe("per_layer_token_embd=CPU");
+    expect(args).toContain("--lazy-mode");
+    expect(args[args.indexOf("--lazy-mode") + 1]).toBe("on");
+    expect(args).not.toContain("--mlock");
+    expect(args).not.toContain("--no-mmap");
   });
 });

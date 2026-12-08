@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,6 +9,7 @@ import type {
   HostLaunchConfig,
   HostStatusResponse,
   OptimizationResult,
+  PleNgramFileInfo,
   TelemetryHistoryResponse,
 } from "../shared/types.ts";
 import {
@@ -353,5 +355,160 @@ describe("llama-host OpenAI API & Control Plane", () => {
     const listAfterJson = (await listAfterDel.json()) as { models: GgufModelInfo[] };
     expect(listAfterJson.models[0].savedConfig).toBeNull();
     expect(listAfterJson.models[0].savedProfileUpdatedAt).toBeNull();
+  });
+
+  test("discovers n-gram folder GGUFs, configures --ple with disk streaming, and saves --ple profile", async () => {
+    const ngramDir = path.join(tempRoot, "ngram");
+    fs.mkdirSync(ngramDir, { recursive: true });
+    const ngramPath = path.join(ngramDir, "Qwen4-Test-engram-Q8_0.gguf");
+
+    // Minimal valid GGUF containing per_layer_token_embd.weight
+    const chunks: Buffer[] = [];
+    const u32 = (n: number) => {
+      const b = Buffer.allocUnsafe(4);
+      b.writeUInt32LE(n, 0);
+      chunks.push(b);
+    };
+    const u64 = (n: number) => {
+      const b = Buffer.allocUnsafe(8);
+      b.writeBigUInt64LE(BigInt(n), 0);
+      chunks.push(b);
+    };
+    const str = (s: string) => {
+      const buf = Buffer.from(s, "utf8");
+      u64(buf.length);
+      chunks.push(buf);
+    };
+    u32(0x46554747);
+    u32(3);
+    u64(1);
+    u64(1);
+    str("general.architecture");
+    u32(8);
+    str("qwen4exp");
+    str("per_layer_token_embd.weight");
+    u32(2);
+    u64(256);
+    u64(1000);
+    u32(8);
+    u64(0);
+    const head = Buffer.concat(chunks);
+    const pad = (32 - (head.length % 32)) % 32;
+    fs.writeFileSync(ngramPath, Buffer.concat([head, Buffer.alloc(pad + 65536)]));
+
+    const putSettings = await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ngramDirs: [ngramDir] }),
+    });
+    expect(putSettings.status).toBe(200);
+
+    const modelsRes = await fetch(`${appServer!.url}/api/models`);
+    expect(modelsRes.status).toBe(200);
+    const modelsJson = (await modelsRes.json()) as {
+      models: GgufModelInfo[];
+      ngramFiles: PleNgramFileInfo[];
+      ngramDirs: string[];
+    };
+    expect(modelsJson.ngramDirs).toContain(path.resolve(ngramDir));
+    expect(modelsJson.ngramFiles.length).toBe(1);
+    expect(modelsJson.ngramFiles[0].path).toBe(path.resolve(ngramPath));
+    expect(modelsJson.models.length).toBe(1);
+    expect(modelsJson.models[0].pleNgramPaths).toContain(path.resolve(ngramPath));
+
+    const optRes = await fetch(`${appServer!.url}/api/optimize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        modelPath: modelFilePath,
+        goal: "balanced",
+        vramBudgetMode: "total",
+        pleNgramPath: ngramPath,
+      }),
+    });
+    expect(optRes.status).toBe(200);
+    const opt = (await optRes.json()) as OptimizationResult;
+    expect(opt.config.pleNgramPath).toBe(ngramPath);
+    expect(opt.config.pleOffloadToCpu).toBe(true);
+    expect(opt.config.lazyMode).toBe("on");
+    expect(opt.config.mlock).toBe(false);
+    expect(opt.config.noMmap).toBe(false);
+    expect(opt.vram.pleDiskStreamedMiB).toBe(Math.round(fs.statSync(ngramPath).size / (1024 * 1024)));
+
+    const saveRes = await fetch(`${appServer!.url}/api/models/profile`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ modelPath: modelFilePath, config: opt.config }),
+    });
+    expect(saveRes.status).toBe(200);
+    const savedProfile = getModelProfile(modelFilePath);
+    expect(savedProfile?.config.pleNgramPath).toBe(ngramPath);
+    expect(savedProfile?.config.pleOffloadToCpu).toBe(true);
+    expect(savedProfile?.config.lazyMode).toBe("on");
+  });
+
+  test("auto-hydrates legacy saved profile without pleNgramPath from <modelDir>/ngram/", async () => {
+    const modelsDir = path.dirname(modelFilePath);
+    const localNgramDir = path.join(modelsDir, "ngram");
+    fs.mkdirSync(localNgramDir, { recursive: true });
+    const localNgramPath = path.join(localNgramDir, "Qwen4-Test-local-ngram-Q8_0.gguf");
+    fs.writeFileSync(localNgramPath, Buffer.alloc(1024));
+
+    // Write a legacy model_profiles JSON row lacking pleNgramPath / lazyMode / pleOffloadToCpu
+    const legacyConfig = {
+      modelPath: modelFilePath,
+      modelAlias: "legacy-qwen4",
+      port: 8081,
+      gpuLayers: "all",
+      moeOffloadMode: "partial",
+      nCpuMoe: 10,
+      ctxSize: 32768,
+      batchSize: 2048,
+      ubatchSize: 512,
+      flashAttn: "on",
+      cacheTypeK: "q8_0",
+      cacheTypeV: "q8_0",
+      threads: 12,
+      threadsBatch: 16,
+      parallel: 1,
+      mlock: false,
+      noMmap: false,
+      fitMode: "on",
+      fitTargetMiB: 1024,
+      mtpEnabled: true,
+      mtpDraftNMax: 3,
+      mtpDraftNMin: 0,
+      mtpDraftPMin: null,
+      mtpSampling: "probabilistic",
+      mtpBackendSampling: true,
+      mtpSidecarPath: null,
+      mtpDraftGpuLayers: "all",
+      jinja: true,
+      reasoningFormat: "auto",
+      extraArgs: [],
+    };
+    const db = new Database(path.join(tempRoot, "data", "llama-host.db"));
+    db.query(
+      "INSERT OR REPLACE INTO model_profiles (model_path, config_json, benchmark_json, updated_at) VALUES (?, ?, NULL, ?)"
+    ).run(path.resolve(modelFilePath), JSON.stringify(legacyConfig), Date.now());
+    db.close();
+
+    // Rescan with empty ngramDirs; local <modelDir>/ngram/ must still be discovered & auto-hydrated
+    await fetch(`${appServer!.url}/api/models/scan`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ngramDirs: [] }),
+    });
+
+    const res = await fetch(`${appServer!.url}/api/models`);
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      models: GgufModelInfo[];
+      ngramFiles: PleNgramFileInfo[];
+    };
+    expect(json.models[0].pleNgramPaths[0]).toBe(path.resolve(localNgramPath));
+    expect(json.models[0].savedConfig?.pleNgramPath).toBe(path.resolve(localNgramPath));
+    expect(json.models[0].savedConfig?.pleOffloadToCpu).toBe(true);
+    expect(json.models[0].savedConfig?.lazyMode).toBe("on");
   });
 });

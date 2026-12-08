@@ -1,10 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { GgufModelInfo } from "../shared/types.ts";
 import { computeOptimalSettings } from "../server/src/optimizer/analytical.ts";
 import type { HardwareSnapshot } from "../server/src/runtime/cuda.ts";
 
 const GIB = 1024 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+const tempDirs: string[] = [];
+afterAll(() => {
+  for (const d of tempDirs) {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+});
 
 function makeHardware(totalMiB = 16303, freeMiB = 15200): HardwareSnapshot {
   return {
@@ -72,6 +82,12 @@ function makeQwen4DenseModel(): GgufModelInfo {
     nonLayerBytes: 400 * MIB,
     isSidecarMtpFile: false,
     sidecarMtpPaths: [],
+    usesPleNgram: false,
+    pleEmbedded: false,
+    pleNgramSize: 0,
+    pleSizeBytes: 0,
+    isPleNgramFile: false,
+    pleNgramPaths: [],
     modifiedAt: Date.now(),
   };
 }
@@ -108,6 +124,12 @@ function makeQwen4LargeMoeModel(): GgufModelInfo {
     nonLayerBytes: 500 * MIB,
     isSidecarMtpFile: false,
     sidecarMtpPaths: [],
+    usesPleNgram: false,
+    pleEmbedded: false,
+    pleNgramSize: 0,
+    pleSizeBytes: 0,
+    isPleNgramFile: false,
+    pleNgramPaths: [],
     modifiedAt: Date.now(),
   };
 }
@@ -168,5 +190,72 @@ describe("Analytical auto-optimizer", () => {
     });
     expect(ctx.config.ctxSize).toBeGreaterThanOrEqual(32768);
     expect(ctx.config.cacheTypeK).toBe("q8_0");
+  });
+
+  test("excludes 20GB embedded or external --ple n-gram table from VRAM and resident RAM via --lazy-mode on", () => {
+    const hw = makeHardware(16303, 15400);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-ple-opt-"));
+    tempDirs.push(dir);
+    const externalPlePath = path.join(dir, "Qwen4-engram-Q8_0.gguf");
+    // Write a sparse/truncated file of known size (8 MiB placeholder for external, test 20 GiB embedded first)
+    fs.writeFileSync(externalPlePath, Buffer.alloc(4 * MIB));
+
+    const qwen4WithEmbeddedPle: GgufModelInfo = {
+      ...makeQwen4DenseModel(),
+      fileSizeBytes: 26 * GIB,
+      usesPleNgram: true,
+      pleEmbedded: true,
+      pleNgramSize: 3,
+      pleSizeBytes: 20 * GIB,
+      pleNgramPaths: [externalPlePath],
+    };
+
+    const res = computeOptimalSettings(qwen4WithEmbeddedPle, hw, {
+      modelPath: qwen4WithEmbeddedPle.path,
+      goal: "balanced",
+      vramBudgetMode: "free",
+      headroomMiB: 1024,
+    });
+
+    expect(res.config.pleNgramPath).toBe(externalPlePath);
+    expect(res.config.pleOffloadToCpu).toBe(true);
+    expect(res.config.lazyMode).toBe("on");
+    expect(res.config.mlock).toBe(false);
+    expect(res.config.noMmap).toBe(false);
+    expect(res.config.gpuLayers).toBe("all");
+    expect(res.vram.fitsInVram).toBe(true);
+    // 6 GB trunk fits cleanly in 15.4 GB VRAM, excluding 20 GB n-gram table
+    expect(res.vram.weightsMiB).toBeLessThan(7000);
+    expect(res.vram.totalEstimatedMiB).toBeLessThanOrEqual(15400);
+    // Resident RAM excludes disk-streamed n-gram too
+    expect(res.estimatedRamMiB).toBeLessThan(2048);
+    expect(res.vram.pleDiskStreamedMiB).toBe(4);
+  });
+
+  test("excludes large embedded 20GB PLE table from VRAM & RAM when no external --ple path is chosen", () => {
+    const hw = makeHardware(16303, 15400);
+    const model: GgufModelInfo = {
+      ...makeQwen4DenseModel(),
+      fileSizeBytes: 26 * GIB,
+      usesPleNgram: true,
+      pleEmbedded: true,
+      pleNgramSize: 3,
+      pleSizeBytes: 20 * GIB,
+    };
+
+    const res = computeOptimalSettings(model, hw, {
+      modelPath: model.path,
+      goal: "balanced",
+      vramBudgetMode: "free",
+      headroomMiB: 1024,
+      pleNgramPath: null,
+    });
+
+    expect(res.config.pleOffloadToCpu).toBe(true);
+    expect(res.config.lazyMode).toBe("on");
+    expect(res.vram.pleDiskStreamedMiB).toBe(20 * 1024);
+    expect(res.vram.weightsMiB).toBeLessThan(7000);
+    expect(res.vram.fitsInVram).toBe(true);
+    expect(res.estimatedRamMiB).toBeLessThan(2048);
   });
 });

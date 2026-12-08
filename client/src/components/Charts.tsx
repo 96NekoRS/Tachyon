@@ -347,6 +347,17 @@ export function StackedVramBar({ vram }: { vram: VramBreakdown }) {
             <span className="font-mono text-slate-200">{(s.mib / 1024).toFixed(2)} GB</span>
           </span>
         ))}
+        {vram.pleDiskStreamedMiB > 0 && (
+          <span
+            className="inline-flex items-center gap-1.5 rounded bg-emerald-500/10 px-1.5 py-0.5 text-emerald-300 ring-1 ring-emerald-500/25 tabular-nums"
+            title="Streamed on-demand from disk via --lazy-mode on and -ot per_layer_token_embd=CPU"
+          >
+            <span>PLE N-gram (disk-streamed):</span>
+            <span className="font-mono font-semibold">
+              {(vram.pleDiskStreamedMiB / 1024).toFixed(2)} GB (0.00 GB VRAM/RAM)
+            </span>
+          </span>
+        )}
       </div>
     </div>
   );

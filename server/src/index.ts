@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { DownloadProgress, GgufModelInfo, WsServerEvent } from "../../shared/types.ts";
+import type {
+  DownloadProgress,
+  GgufModelInfo,
+  PleNgramFileInfo,
+  WsServerEvent,
+} from "../../shared/types.ts";
 import { getAssetsDir, getClientDistDir } from "./config.ts";
 import { getSettings, initDatabase, updateSettings } from "./db/database.ts";
-import { scanModelDirectories } from "./gguf/scanner.ts";
+import { scanModelLibrary } from "./gguf/scanner.ts";
 import { BenchmarkAutoTuner, type TrialRunner } from "./optimizer/benchmark.ts";
 import { createApiHandler } from "./routes/api.ts";
 import { createOpenAiHandler } from "./routes/openai.ts";
@@ -14,6 +19,7 @@ export interface AppServerOptions {
   port?: number;
   dataDir?: string;
   modelDirs?: string[];
+  ngramDirs?: string[];
   mockUpstreamUrl?: string | null;
   trialRunner?: TrialRunner;
   disableTelemetry?: boolean;
@@ -49,8 +55,16 @@ function serveStaticFile(filePath: string): Response {
 
 export function createAppServer(options: AppServerOptions = {}): AppServerInstance {
   initDatabase(options.dataDir);
-  if (options.modelDirs && options.modelDirs.length > 0) {
-    updateSettings({ modelDirs: options.modelDirs });
+  if (
+    (options.modelDirs && options.modelDirs.length > 0) ||
+    options.ngramDirs !== undefined
+  ) {
+    updateSettings({
+      ...(options.modelDirs && options.modelDirs.length > 0
+        ? { modelDirs: options.modelDirs }
+        : {}),
+      ...(options.ngramDirs !== undefined ? { ngramDirs: options.ngramDirs } : {}),
+    });
   }
   const settings = getSettings();
 
@@ -59,10 +73,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   const benchmarkTuner = new BenchmarkAutoTuner();
   const activeDownloads = new Map<string, DownloadProgress>();
 
-  let cachedModels: GgufModelInfo[] = scanModelDirectories(settings.modelDirs);
-  const refreshModels = (dirs?: string[]): GgufModelInfo[] => {
-    const targetDirs = dirs ?? getSettings().modelDirs;
-    cachedModels = scanModelDirectories(targetDirs);
+  const initialScan = scanModelLibrary(settings.modelDirs, settings.ngramDirs);
+  let cachedModels: GgufModelInfo[] = initialScan.models;
+  let cachedNgramFiles: PleNgramFileInfo[] = initialScan.ngramFiles;
+  const refreshModels = (dirs?: string[], ngramDirs?: string[]): GgufModelInfo[] => {
+    const curr = getSettings();
+    const res = scanModelLibrary(dirs ?? curr.modelDirs, ngramDirs ?? curr.ngramDirs);
+    cachedModels = res.models;
+    cachedNgramFiles = res.ngramFiles;
     return cachedModels;
   };
 
@@ -115,6 +133,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     telemetry,
     benchmarkTuner,
     getCachedModels: () => cachedModels,
+    getCachedNgramFiles: () => cachedNgramFiles,
     refreshModels,
     activeDownloads,
     broadcastDownload,

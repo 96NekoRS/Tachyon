@@ -1,8 +1,10 @@
 import fs from "node:fs";
+import path from "node:path";
 import type {
   GgufModelInfo,
   HostLaunchConfig,
   KvCacheType,
+  LazyMode,
   OptimizationGoal,
   OptimizationRequest,
   OptimizationResult,
@@ -10,8 +12,29 @@ import type {
   VramBudgetMode,
 } from "../../../shared/types.ts";
 import type { HardwareSnapshot } from "../runtime/cuda.ts";
+import { isLocalModelNgram } from "../gguf/scanner.ts";
 
 const MIB = 1024 * 1024;
+
+function measurePlePathBytes(plePath: string | null | undefined): number {
+  if (!plePath) return 0;
+  try {
+    const stat = fs.statSync(plePath);
+    if (stat.isFile()) return stat.size;
+    if (stat.isDirectory()) {
+      let sum = 0;
+      for (const entry of fs.readdirSync(plePath, { withFileTypes: true })) {
+        if (entry.isFile() && /\.(gguf|gguf_file)$/i.test(entry.name)) {
+          sum += fs.statSync(path.join(plePath, entry.name)).size;
+        }
+      }
+      return sum;
+    }
+  } catch {
+    // missing or inaccessible
+  }
+  return 0;
+}
 
 function kvBytesPerElement(t: KvCacheType): number {
   switch (t) {
@@ -129,10 +152,45 @@ export function computeOptimalSettings(
   const mtpSupported = model.mtpEmbedded || sidecarPath !== null;
   const wantMtp = mtpSupported && request.enableMtpIfSupported !== false;
   const mtpRawBytes = mtpSupported ? estimateMtpSizeBytes(model, sidecarPath) : 0;
-  // Embedded MTP is already inside model.fileSizeBytes; separate trunk weights cleanly
-  const trunkBytes = model.mtpEmbedded
-    ? Math.max(0, model.fileSizeBytes - model.mtpSizeBytes)
-    : model.fileSizeBytes;
+
+  // PLE / N-gram accounting: isolate embedded/external per-layer n-gram table so disk-streamed
+  // tables take 0 MiB VRAM and 0 MiB resident RAM (--ple + -ot per_layer_token_embd=CPU + --lazy-mode on).
+  const firstPle = model.pleNgramPaths[0] ?? null;
+  const shouldAutoPickPle = Boolean(
+    firstPle && (model.usesPleNgram || isLocalModelNgram(model.directory, firstPle))
+  );
+  const selectedPlePath =
+    request.pleNgramPath !== undefined
+      ? request.pleNgramPath
+      : shouldAutoPickPle
+      ? firstPle
+      : null;
+  const externalPleBytes = measurePlePathBytes(selectedPlePath);
+  const hasAnyPle = model.usesPleNgram || model.pleEmbedded || Boolean(selectedPlePath);
+  const pleOffloadToCpu = request.pleOffloadToCpu ?? hasAnyPle;
+  const lazyMode: LazyMode = request.lazyMode ?? (hasAnyPle ? "on" : "auto");
+  const effectivePleBytes = selectedPlePath
+    ? externalPleBytes > 0
+      ? externalPleBytes
+      : model.pleSizeBytes
+    : model.pleSizeBytes;
+  const pleTableMiB = Math.round(effectivePleBytes / MIB);
+  const pleDiskStreamed =
+    hasAnyPle &&
+    (lazyMode === "on" || (lazyMode === "auto" && effectivePleBytes > 4 * 1024 * MIB));
+  const pleDiskStreamedMiB = pleDiskStreamed ? pleTableMiB : 0;
+  const pleRamMiB = hasAnyPle && pleOffloadToCpu && !pleDiskStreamed ? pleTableMiB : 0;
+
+  const baseTrunkBytes = Math.max(
+    0,
+    model.fileSizeBytes -
+      (model.mtpEmbedded ? model.mtpSizeBytes : 0) -
+      (model.pleEmbedded ? model.pleSizeBytes : 0)
+  );
+  const trunkBytes =
+    hasAnyPle && !pleOffloadToCpu && !pleDiskStreamed
+      ? baseTrunkBytes + effectivePleBytes
+      : baseTrunkBytes;
   const trunkMiB = Math.round(trunkBytes / MIB);
   const mtpWeightMiB = Math.round(mtpRawBytes / MIB);
   const mtpDraftOverheadMiB = wantMtp ? mtpWeightMiB + 96 : 0;
@@ -203,7 +261,7 @@ export function computeOptimalSettings(
     const weightBudgetMiB = Math.max(0, budgetMiB - nonWeightVramMiB);
 
     let weightsVramMiB = trunkMiB;
-    let estimatedRamMiB = 512; // runtime base overhead
+    let estimatedRamMiB = 512 + pleRamMiB; // runtime base overhead + resident PLE (0 if disk-streamed)
     let gpuLayers: "all" | number = "all";
     let moeOffloadMode: "none" | "partial" | "all" = "none";
     let nCpuMoe = 0;
@@ -283,6 +341,7 @@ export function computeOptimalSettings(
         mtpHeadMiB: mtpMiB,
         computeBufferMiB: computeMiB,
         headroomMiB,
+        pleDiskStreamedMiB,
         totalEstimatedMiB,
         budgetMiB,
         availableVramMiB: rawVramMiB,
@@ -355,16 +414,19 @@ export function computeOptimalSettings(
     mtpDraftGpuLayers: "all",
     jinja: true,
     reasoningFormat: model.isQwen4 || /deepseek|qwen3|qwq|r1/i.test(model.name) ? "auto" : "none",
+    pleNgramPath: selectedPlePath,
+    pleOffloadToCpu,
+    lazyMode,
     extraArgs: [],
   };
 
-  // Rough roofline throughput estimate
+  // Rough roofline throughput estimate (exclude PLE lookup table from dense matmul active bytes)
   const primaryGpuName = hardware.cuda.gpus[0]?.name ?? "";
   const bwGBs = estimateBandwidthGBs(primaryGpuName);
   const activeBytesGB =
     model.isMoe && model.expertCount > 0 && model.expertUsedCount > 0
-      ? (trunkBytes * (0.2 + 0.8 * (model.expertUsedCount / model.expertCount))) / 1e9
-      : trunkBytes / 1e9;
+      ? (baseTrunkBytes * (0.2 + 0.8 * (model.expertUsedCount / model.expertCount))) / 1e9
+      : baseTrunkBytes / 1e9;
   let estimatedTokPerSec = 0;
   if (chosen.gpuOffloadPct === 100 && activeBytesGB > 0) {
     estimatedTokPerSec = Math.round((bwGBs * 0.72) / Math.max(0.4, activeBytesGB));
@@ -391,6 +453,19 @@ export function computeOptimalSettings(
   if (model.recurrentLayerCount > 0) {
     notes.push(
       `Hybrid attention detected: ${model.fullAttentionLayerCount} full-attention + ${model.recurrentLayerCount} recurrent layers — KV cache scales only with full-attention layers.`
+    );
+  }
+  if (pleDiskStreamed) {
+    const sizeText =
+      pleTableMiB > 0 ? `${(pleTableMiB / 1024).toFixed(2)} GB` : "external/embedded";
+    notes.push(
+      `PLE n-gram table (${sizeText}) excluded from VRAM and resident RAM via --lazy-mode on and -ot per_layer_token_embd=CPU${
+        selectedPlePath ? ` (--ple ${path.basename(selectedPlePath)})` : ""
+      }.`
+    );
+  } else if (hasAnyPle && pleOffloadToCpu) {
+    notes.push(
+      `PLE n-gram table (${(pleTableMiB / 1024).toFixed(2)} GB) kept off VRAM (-ot per_layer_token_embd=CPU) in system RAM.`
     );
   }
   if (chosen.mtpEnabled) {

@@ -435,6 +435,10 @@ function isNextnTensor(name: string): boolean {
   return /(^|\.)nextn\./i.test(name);
 }
 
+function isPleNgramTensor(name: string): boolean {
+  return /^per_layer_token_embd(\.|$)/i.test(name);
+}
+
 function isMoeExpertTensor(name: string): boolean {
   return /blk\.\d+\..*(exps|expert)/i.test(name);
 }
@@ -477,7 +481,9 @@ export function inspectGgufModel(
   const baseName = path.basename(resolvedPrimary);
   const displayName = String(
     meta["general.name"] ??
-      baseName.replace(/-\d{5}-of-\d{5}\.gguf$/i, "").replace(/\.gguf$/i, "")
+      baseName
+        .replace(/-\d{5}-of-\d{5}\.(gguf|gguf_file)$/i, "")
+        .replace(/\.(gguf|gguf_file)$/i, "")
   );
 
   const isQwen4 =
@@ -503,6 +509,8 @@ export function inspectGgufModel(
 
   let mtpTensorCount = 0;
   let mtpSizeBytes = 0;
+  let pleTensorCount = 0;
+  let pleSizeBytes = 0;
   let nonLayerBytes = 0;
   let totalMoeExpertBytes = 0;
   let totalAttentionDenseBytes = 0;
@@ -511,6 +519,11 @@ export function inspectGgufModel(
   const nextnLayerSet = new Set<number>();
 
   for (const t of allTensors) {
+    if (isPleNgramTensor(t.name)) {
+      pleTensorCount += 1;
+      pleSizeBytes += t.sizeBytes;
+      continue;
+    }
     const blk = extractBlockIndex(t.name);
     if (isNextnTensor(t.name)) {
       mtpTensorCount += 1;
@@ -582,8 +595,23 @@ export function inspectGgufModel(
     (/^mtp[-_.]/i.test(baseName) || /\.mtp\./i.test(baseName)) ||
     (allTensors.length > 0 && mtpTensorCount / allTensors.length >= 0.5 && trunkLayerSet.size === 0);
 
+  const pleNgramSize = numericMeta(meta, `${arch}.ple.ngram_size`, 0);
+  const hasPleMeta =
+    pleNgramSize > 0 ||
+    Boolean(meta[`${arch}.ple.layers`]) ||
+    numericMeta(meta, `${arch}.embedding_length_per_layer_input`, 0) > 0;
+  const pleEmbedded = pleSizeBytes > 0;
+  const usesPleNgram = hasPleMeta || pleEmbedded;
+  const isPleNgramFile =
+    (allTensors.length > 0 && pleTensorCount > 0 && trunkLayerSet.size === 0) ||
+    (trunkLayerSet.size === 0 &&
+      !isSidecarMtpFile &&
+      /(^|[-_.\\/])(ngram|engram|ple)([-_.\\/]|$)/i.test(resolvedPrimary));
+
   return {
-    id: baseName.replace(/-\d{5}-of-\d{5}\.gguf$/i, "").replace(/\.gguf$/i, ""),
+    id: baseName
+      .replace(/-\d{5}-of-\d{5}\.(gguf|gguf_file)$/i, "")
+      .replace(/\.(gguf|gguf_file)$/i, ""),
     name: displayName,
     path: resolvedPrimary,
     directory: path.dirname(resolvedPrimary),
@@ -613,6 +641,12 @@ export function inspectGgufModel(
     nonLayerBytes,
     isSidecarMtpFile,
     sidecarMtpPaths,
+    usesPleNgram,
+    pleEmbedded,
+    pleNgramSize,
+    pleSizeBytes,
+    isPleNgramFile,
+    pleNgramPaths: [],
     modifiedAt: stat.mtimeMs,
   };
 }

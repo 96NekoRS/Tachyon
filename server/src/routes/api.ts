@@ -7,6 +7,7 @@ import type {
   HostLaunchConfig,
   HostStatusResponse,
   OptimizationRequest,
+  PleNgramFileInfo,
   TelemetryHistoryResponse,
 } from "../../../shared/types.ts";
 import {
@@ -18,6 +19,7 @@ import {
   updateSettings,
 } from "../db/database.ts";
 import {
+  findLocalNgramFiles,
   getSingleModelInfo,
   hydrateModelProfiles,
 } from "../gguf/scanner.ts";
@@ -43,7 +45,8 @@ export interface ApiRouterDeps {
   telemetry: TelemetryCollector;
   benchmarkTuner: BenchmarkAutoTuner;
   getCachedModels: () => GgufModelInfo[];
-  refreshModels: (dirs?: string[]) => GgufModelInfo[];
+  getCachedNgramFiles: () => PleNgramFileInfo[];
+  refreshModels: (dirs?: string[], ngramDirs?: string[]) => GgufModelInfo[];
   activeDownloads: Map<string, DownloadProgress>;
   broadcastDownload: (progress: DownloadProgress) => void;
   trialRunner?: TrialRunner;
@@ -67,6 +70,34 @@ function apiError(status: number, error: string): Response {
 
 async function readJson<T>(req: Request): Promise<T> {
   return (await req.json()) as T;
+}
+
+function applyLaunchPleSafeguard(
+  cfg: HostLaunchConfig,
+  modelInfo: GgufModelInfo | null,
+  explicitPleProvided: boolean
+): HostLaunchConfig {
+  if (cfg.pleNgramPath && cfg.pleNgramPath.trim()) {
+    return cfg;
+  }
+  const localFiles = findLocalNgramFiles(path.dirname(cfg.modelPath));
+  const fallbackPle =
+    localFiles[0] ??
+    (modelInfo?.usesPleNgram && !modelInfo.pleEmbedded
+      ? modelInfo.pleNgramPaths[0] ?? null
+      : null);
+  const requiresExternalPle = Boolean(modelInfo?.usesPleNgram && !modelInfo.pleEmbedded);
+  if (fallbackPle && (requiresExternalPle || !explicitPleProvided)) {
+    return {
+      ...cfg,
+      pleNgramPath: fallbackPle,
+      pleOffloadToCpu: true,
+      lazyMode: "on",
+      mlock: false,
+      noMmap: false,
+    };
+  }
+  return cfg;
 }
 
 export function createApiHandler(deps: ApiRouterDeps) {
@@ -117,7 +148,11 @@ export function createApiHandler(deps: ApiRouterDeps) {
       // GET /api/models
       if (req.method === "GET" && url.pathname === "/api/models") {
         const models = hydrateModelProfiles(deps.getCachedModels());
-        return json({ models });
+        return json({
+          models,
+          ngramFiles: deps.getCachedNgramFiles(),
+          ngramDirs: getSettings().ngramDirs,
+        });
       }
 
       // PUT|POST /api/models/profile
@@ -175,18 +210,30 @@ export function createApiHandler(deps: ApiRouterDeps) {
 
       // POST /api/models/scan
       if (req.method === "POST" && url.pathname === "/api/models/scan") {
-        let body: { modelDirs?: string[] } = {};
+        let body: { modelDirs?: string[]; ngramDirs?: string[] } = {};
         try {
-          body = await readJson<{ modelDirs?: string[] }>(req);
+          body = await readJson<{ modelDirs?: string[]; ngramDirs?: string[] }>(req);
         } catch {
           // empty body ok
         }
+        const patch: Partial<AppSettings> = {};
         if (Array.isArray(body.modelDirs) && body.modelDirs.length > 0) {
-          updateSettings({ modelDirs: body.modelDirs });
+          patch.modelDirs = body.modelDirs;
+        }
+        if (Array.isArray(body.ngramDirs)) {
+          patch.ngramDirs = body.ngramDirs;
+        }
+        if (Object.keys(patch).length > 0) {
+          updateSettings(patch);
         }
         const settings = getSettings();
-        const models = deps.refreshModels(settings.modelDirs);
-        return json({ models, modelDirs: settings.modelDirs });
+        const models = deps.refreshModels(settings.modelDirs, settings.ngramDirs);
+        return json({
+          models,
+          ngramFiles: deps.getCachedNgramFiles(),
+          modelDirs: settings.modelDirs,
+          ngramDirs: settings.ngramDirs,
+        });
       }
 
       // POST /api/optimize
@@ -196,7 +243,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
         const settings = getSettings();
         const model =
           deps.getCachedModels().find((m) => m.path === path.resolve(body.modelPath)) ??
-          getSingleModelInfo(body.modelPath, settings.modelDirs);
+          getSingleModelInfo(body.modelPath, settings.modelDirs, settings.ngramDirs);
         if (!model) {
           return apiError(404, `GGUF model not found: ${body.modelPath}`);
         }
@@ -222,7 +269,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
         const settings = getSettings();
         const model =
           deps.getCachedModels().find((m) => m.path === path.resolve(body.modelPath)) ??
-          getSingleModelInfo(body.modelPath, settings.modelDirs);
+          getSingleModelInfo(body.modelPath, settings.modelDirs, settings.ngramDirs);
         if (!model) return apiError(404, `GGUF model not found: ${body.modelPath}`);
 
         const { binaryPath } = findLlamaServerBinary(settings.customLlamaServerPath);
@@ -287,13 +334,19 @@ export function createApiHandler(deps: ApiRouterDeps) {
           );
         }
 
-        const launchConfig: HostLaunchConfig = {
+        const rawConfig: HostLaunchConfig = {
           ...body.config,
           port: settings.internalPort,
         };
         const modelInfo =
-          deps.getCachedModels().find((m) => m.path === path.resolve(launchConfig.modelPath)) ??
-          getSingleModelInfo(launchConfig.modelPath, settings.modelDirs);
+          deps.getCachedModels().find((m) => m.path === path.resolve(rawConfig.modelPath)) ??
+          getSingleModelInfo(rawConfig.modelPath, settings.modelDirs, settings.ngramDirs);
+
+        const explicitPleProvided = Object.prototype.hasOwnProperty.call(
+          body.config,
+          "pleNgramPath"
+        );
+        const launchConfig = applyLaunchPleSafeguard(rawConfig, modelInfo, explicitPleProvided);
 
         saveModelProfile(launchConfig.modelPath, launchConfig);
         updateSettings({ lastModelPath: path.resolve(launchConfig.modelPath) });
@@ -320,7 +373,12 @@ export function createApiHandler(deps: ApiRouterDeps) {
         if (!binaryPath) {
           return apiError(400, "llama-server binary not found.");
         }
-        const state = await deps.hostManager.start(binaryPath, cfg, current.activeModel);
+        const launchCfg = applyLaunchPleSafeguard(
+          cfg,
+          current.activeModel,
+          Boolean(cfg.pleNgramPath)
+        );
+        const state = await deps.hostManager.start(binaryPath, launchCfg, current.activeModel);
         return json({ state }, state.state === "running" ? 200 : 500);
       }
 
@@ -375,7 +433,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
           (p) => {
             deps.broadcastDownload(p);
             if (p.status === "completed") {
-              deps.refreshModels(settings.modelDirs);
+              deps.refreshModels(settings.modelDirs, settings.ngramDirs);
             }
           }
         ).catch((err) => {
@@ -399,8 +457,12 @@ export function createApiHandler(deps: ApiRouterDeps) {
       if (req.method === "PUT" && url.pathname === "/api/settings") {
         const patch = await readJson<Partial<AppSettings>>(req);
         const updated = updateSettings(patch);
-        const models = deps.refreshModels(updated.modelDirs);
-        return json({ settings: updated, models });
+        const models = deps.refreshModels(updated.modelDirs, updated.ngramDirs);
+        return json({
+          settings: updated,
+          models,
+          ngramFiles: deps.getCachedNgramFiles(),
+        });
       }
 
       return apiError(404, `Unknown API endpoint: ${req.method} ${url.pathname}`);

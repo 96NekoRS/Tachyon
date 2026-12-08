@@ -9,6 +9,7 @@ import type {
   HuggingFaceFileItem,
   OptimizationRequest,
   OptimizationResult,
+  PleNgramFileInfo,
   RuntimeStatus,
   ServerLogEntry,
   TelemetryHistoryResponse,
@@ -43,7 +44,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getStatus: () => requestJson<HostStatusResponse>("/api/status"),
   getTelemetryHistory: () => requestJson<TelemetryHistoryResponse>("/api/telemetry/history"),
-  getModels: () => requestJson<{ models: GgufModelInfo[] }>("/api/models"),
+  getModels: () =>
+    requestJson<{
+      models: GgufModelInfo[];
+      ngramFiles: PleNgramFileInfo[];
+      ngramDirs: string[];
+    }>("/api/models"),
   saveModelProfile: (modelPath: string, config: HostLaunchConfig) =>
     requestJson<{
       saved: boolean;
@@ -63,10 +69,15 @@ export const api = {
     }>(`/api/models/profile?modelPath=${encodeURIComponent(modelPath)}`, {
       method: "DELETE",
     }),
-  scanModels: (modelDirs?: string[]) =>
-    requestJson<{ models: GgufModelInfo[]; modelDirs: string[] }>("/api/models/scan", {
+  scanModels: (payload?: { modelDirs?: string[]; ngramDirs?: string[] }) =>
+    requestJson<{
+      models: GgufModelInfo[];
+      ngramFiles: PleNgramFileInfo[];
+      modelDirs: string[];
+      ngramDirs: string[];
+    }>("/api/models/scan", {
       method: "POST",
-      body: JSON.stringify(modelDirs ? { modelDirs } : {}),
+      body: JSON.stringify(payload ?? {}),
     }),
   optimizeModel: (payload: OptimizationRequest) =>
     requestJson<OptimizationResult>("/api/optimize", {
@@ -122,7 +133,11 @@ export const api = {
       body: JSON.stringify({ id }),
     }),
   updateSettings: (patch: Partial<AppSettings>) =>
-    requestJson<{ settings: AppSettings; models: GgufModelInfo[] }>("/api/settings", {
+    requestJson<{
+      settings: AppSettings;
+      models: GgufModelInfo[];
+      ngramFiles: PleNgramFileInfo[];
+    }>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(patch),
     }),
