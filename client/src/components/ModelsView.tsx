@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   FolderPlus,
@@ -153,7 +155,18 @@ export function ModelsView({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showLogs, setShowLogs] = useState(false);
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((curr) => (curr === key ? null : curr)), 1600);
+    } catch {
+      // ignore clipboard blocked
+    }
+  };
 
   // Add directory modal
   const [addDirOpen, setAddDirOpen] = useState(false);
@@ -455,6 +468,8 @@ export function ModelsView({
   const isDirty = Boolean(
     config && (!hasSavedProfile || !configsEqual(config, selectedModel?.savedConfig))
   );
+  const effectiveModelId = config?.modelAlias?.trim() || selectedModel?.id || "";
+  const baseUrl = `${window.location.origin}/v1`;
 
   return (
     <div className="space-y-4">
@@ -568,12 +583,21 @@ export function ModelsView({
                 const selected = selectedModel?.path === m.path;
                 const running = host?.state === "running" && host.activeModel?.path === m.path;
                 const hasMtp = m.mtpEmbedded || m.sidecarMtpPaths.length > 0;
+                const cardModelId = m.savedConfig?.modelAlias?.trim() || m.id;
+                const cardCopyKey = `card:${m.path}`;
                 return (
-                  <button
+                  <div
                     key={m.path}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setSelectedPath(m.path)}
-                    className={`w-full rounded-lg border p-3 text-left transition ${
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedPath(m.path);
+                      }
+                    }}
+                    className={`w-full cursor-pointer rounded-lg border p-3 text-left transition ${
                       selected
                         ? "border-pink-500/60 bg-pink-500/10"
                         : "border-slate-800/80 bg-[#0a0f18] hover:border-slate-700"
@@ -595,6 +619,31 @@ export function ModelsView({
                           </span>
                         )}
                       </div>
+                    </div>
+
+                    <div className="mt-1 flex items-center justify-between gap-1.5">
+                      <span
+                        className="truncate font-mono text-[10px] text-slate-400"
+                        title={`OpenAI Model ID: ${cardModelId}`}
+                      >
+                        id: {cardModelId}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void copyText(cardCopyKey, cardModelId);
+                        }}
+                        title={`Copy Model ID (${cardModelId})`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-700/80 bg-slate-900/90 px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-pink-500/50 hover:text-white"
+                      >
+                        {copiedKey === cardCopyKey ? (
+                          <Check className="h-2.5 w-2.5 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-2.5 w-2.5" />
+                        )}
+                        <span>{copiedKey === cardCopyKey ? "Copied" : "ID"}</span>
+                      </button>
                     </div>
 
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
@@ -630,7 +679,7 @@ export function ModelsView({
                         </span>
                       )}
                     </div>
-                  </button>
+                  </div>
                 );
               })
             )}
@@ -747,6 +796,75 @@ export function ModelsView({
                       {isThisModelRunning ? "Apply & Restart" : "Launch Model"}
                     </button>
                   </div>
+                </div>
+
+                {/* Harness Setup Bar */}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-[#080c14] px-3 py-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-3 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-medium text-slate-400">Model ID:</span>
+                      <code className="max-w-[260px] truncate rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-pink-300">
+                        {effectiveModelId}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void copyText("selected-id", effectiveModelId)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 hover:border-pink-500/50 hover:text-white"
+                      >
+                        {copiedKey === "selected-id" ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedKey === "selected-id" ? "Copied ID" : "Copy ID"}
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-[11px] font-medium text-slate-400">Endpoint:</span>
+                      <code className="truncate rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] text-cyan-300">
+                        {baseUrl}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void copyText("selected-url", baseUrl)}
+                        className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200 hover:border-cyan-500/50 hover:text-white"
+                      >
+                        {copiedKey === "selected-url" ? (
+                          <Check className="h-3 w-3 text-emerald-400" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                        {copiedKey === "selected-url" ? "Copied" : "Copy URL"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        "harness-json",
+                        JSON.stringify(
+                          {
+                            baseURL: baseUrl,
+                            model: effectiveModelId,
+                            apiKey: settings?.apiKey || "not-needed",
+                          },
+                          null,
+                          2
+                        )
+                      )
+                    }
+                    className="inline-flex items-center gap-1 rounded border border-pink-500/40 bg-pink-500/10 px-2.5 py-1 text-[11px] font-medium text-pink-200 hover:bg-pink-500/20"
+                  >
+                    {copiedKey === "harness-json" ? (
+                      <Check className="h-3 w-3 text-emerald-400" />
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                    {copiedKey === "harness-json" ? "Copied JSON" : "Copy Harness JSON"}
+                  </button>
                 </div>
 
                 <div className="mt-3 grid grid-cols-2 gap-2.5 border-t border-slate-800/80 pt-3 text-xs sm:grid-cols-4">

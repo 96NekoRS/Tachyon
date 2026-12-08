@@ -15,12 +15,15 @@ export function TopBar({
   onRefresh: () => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [busy, setBusy] = useState(false);
 
   const baseUrl = `${window.location.origin}/v1`;
   const state = host?.state ?? "stopped";
+  const activeModelId =
+    host?.activeConfig?.modelAlias?.trim() || host?.activeModel?.id || null;
   const activeName =
-    host?.activeConfig?.modelAlias || host?.activeModel?.name || "No model loaded";
+    activeModelId || host?.activeModel?.name || "No model loaded";
   const mtpOn = Boolean(host?.activeConfig?.mtpEnabled);
 
   const handleCopy = async () => {
@@ -28,6 +31,17 @@ export function TopBar({
       await navigator.clipboard.writeText(baseUrl);
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // ignore clipboard blocked
+    }
+  };
+
+  const handleCopyModelId = async () => {
+    if (!activeModelId) return;
+    try {
+      await navigator.clipboard.writeText(activeModelId);
+      setCopiedId(true);
+      setTimeout(() => setCopiedId(false), 1600);
     } catch {
       // ignore clipboard blocked
     }
@@ -112,6 +126,24 @@ export function TopBar({
               </span>
             </div>
           </div>
+        )}
+
+        {activeModelId && (
+          <button
+            type="button"
+            onClick={handleCopyModelId}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-pink-500/40 bg-pink-500/10 px-2.5 py-1.5 text-xs text-pink-200 transition hover:bg-pink-500/20"
+            title={`Copy Model ID (${activeModelId}) for harness`}
+          >
+            {copiedId ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            <span className="max-w-[200px] truncate font-mono">
+              {copiedId ? "Copied ID" : activeModelId}
+            </span>
+          </button>
         )}
 
         <button

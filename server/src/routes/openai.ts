@@ -56,9 +56,28 @@ function checkAuth(req: Request, settings: AppSettings): boolean {
   return xApiKey === configured;
 }
 
-function toOpenAiModelObject(m: GgufModelInfo, activeId: string | null) {
+function getEffectiveModelId(
+  m: GgufModelInfo,
+  activeId: string | null,
+  activeModelPath: string | null
+): string {
+  if (activeModelPath && m.path === activeModelPath && activeId) {
+    return activeId;
+  }
+  return m.savedConfig?.modelAlias?.trim() || m.id;
+}
+
+function toOpenAiModelObject(
+  m: GgufModelInfo,
+  activeId: string | null,
+  activeModelPath: string | null
+) {
+  const effectiveId = getEffectiveModelId(m, activeId, activeModelPath);
+  const isActive = Boolean(
+    activeId && (effectiveId === activeId || (activeModelPath && m.path === activeModelPath))
+  );
   return {
-    id: m.id,
+    id: effectiveId,
     object: "model",
     created: Math.floor(m.modifiedAt / 1000),
     owned_by: "llama-host",
@@ -70,7 +89,7 @@ function toOpenAiModelObject(m: GgufModelInfo, activeId: string | null) {
       mtp_supported: m.mtpEmbedded || m.sidecarMtpPaths.length > 0,
       is_moe: m.isMoe,
       file_size_bytes: m.fileSizeBytes,
-      active: activeId === m.id,
+      active: isActive,
     },
   };
 }
@@ -88,9 +107,11 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
 
     if (isHealth) {
       const host = deps.getHostState();
+      const activeId =
+        host.activeConfig?.modelAlias?.trim() || host.activeModel?.id || null;
       return jsonOk({
         status: host.state === "running" ? "ok" : host.state,
-        active_model: host.activeModel?.id ?? host.activeConfig?.modelAlias ?? null,
+        active_model: activeId,
         error: host.error,
       });
     }
@@ -105,10 +126,14 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       const host = deps.getHostState();
       const activeId =
         host.state === "running"
-          ? host.activeConfig?.modelAlias || host.activeModel?.id || null
+          ? host.activeConfig?.modelAlias?.trim() || host.activeModel?.id || null
           : null;
+      const activePath =
+        host.state === "running" ? host.activeModel?.path ?? host.activeConfig?.modelPath ?? null : null;
       const scanned = deps.listModels();
-      const data = scanned.map((m) => toOpenAiModelObject(m, activeId));
+      const data = scanned
+        .map((m) => toOpenAiModelObject(m, activeId, activePath))
+        .sort((a, b) => Number(b.meta.active) - Number(a.meta.active));
 
       if (activeId && !data.some((d) => d.id === activeId)) {
         data.unshift({
@@ -138,12 +163,20 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       const host = deps.getHostState();
       const activeId =
         host.state === "running"
-          ? host.activeConfig?.modelAlias || host.activeModel?.id || null
+          ? host.activeConfig?.modelAlias?.trim() || host.activeModel?.id || null
           : null;
+      const activePath =
+        host.state === "running" ? host.activeModel?.path ?? host.activeConfig?.modelPath ?? null : null;
       const scanned = deps.listModels();
-      const found = scanned.find((m) => m.id === id || m.name === id);
+      const found = scanned.find(
+        (m) =>
+          getEffectiveModelId(m, activeId, activePath) === id ||
+          m.id === id ||
+          m.name === id ||
+          m.savedConfig?.modelAlias?.trim() === id
+      );
       if (found) {
-        return jsonOk(toOpenAiModelObject(found, activeId));
+        return jsonOk(toOpenAiModelObject(found, activeId, activePath));
       }
       if (activeId && id === activeId) {
         return jsonOk({

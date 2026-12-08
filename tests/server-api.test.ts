@@ -511,4 +511,28 @@ describe("llama-host OpenAI API & Control Plane", () => {
     expect(json.models[0].savedConfig?.pleOffloadToCpu).toBe(true);
     expect(json.models[0].savedConfig?.lazyMode).toBe("on");
   });
+
+  test("exposes saved modelAlias consistently in GET /v1/models and GET /v1/models/:id", async () => {
+    const modelsRes = await fetch(`${appServer!.url}/api/models`);
+    const modelsJson = (await modelsRes.json()) as { models: GgufModelInfo[] };
+    const saved = modelsJson.models[0].savedConfig!;
+    await fetch(`${appServer!.url}/api/models/profile`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        modelPath: modelFilePath,
+        config: { ...saved, modelAlias: "harness-qwen4-alias" },
+      }),
+    });
+
+    const v1List = await fetch(`${appServer!.url}/v1/models`);
+    expect(v1List.status).toBe(200);
+    const v1Json = (await v1List.json()) as { data: Array<{ id: string }> };
+    expect(v1Json.data[0].id).toBe("harness-qwen4-alias");
+
+    const v1Single = await fetch(`${appServer!.url}/v1/models/harness-qwen4-alias`);
+    expect(v1Single.status).toBe(200);
+    const singleJson = (await v1Single.json()) as { id: string };
+    expect(singleJson.id).toBe("harness-qwen4-alias");
+  });
 });

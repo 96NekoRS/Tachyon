@@ -8,7 +8,7 @@ import type {
 } from "../../shared/types.ts";
 import { getAssetsDir, getClientDistDir } from "./config.ts";
 import { getSettings, initDatabase, updateSettings } from "./db/database.ts";
-import { scanModelLibrary } from "./gguf/scanner.ts";
+import { hydrateModelProfiles, scanModelLibrary } from "./gguf/scanner.ts";
 import { BenchmarkAutoTuner, type TrialRunner } from "./optimizer/benchmark.ts";
 import { createApiHandler } from "./routes/api.ts";
 import { createOpenAiHandler } from "./routes/openai.ts";
@@ -124,7 +124,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
       }
       return null;
     },
-    listModels: () => cachedModels,
+    listModels: () => hydrateModelProfiles(cachedModels),
     telemetry,
   });
 

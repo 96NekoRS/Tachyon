@@ -36,13 +36,14 @@ export function PlaygroundView({
   const [maxTokens, setMaxTokens] = useState(1024);
   const [streaming, setStreaming] = useState(false);
   const [showSnippets, setShowSnippets] = useState(false);
-  const [snippetTab, setSnippetTab] = useState<"curl" | "python" | "ts">("curl");
+  const [snippetTab, setSnippetTab] = useState<"curl" | "python" | "ts" | "harness">("harness");
   const [copied, setCopied] = useState(false);
+  const [copiedId, setCopiedId] = useState(false);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
   const abortRef = useRef<AbortController | null>(null);
 
   const activeModelId =
-    host?.activeConfig?.modelAlias || host?.activeModel?.id || "local-model";
+    host?.activeConfig?.modelAlias?.trim() || host?.activeModel?.id || "local-model";
   const baseUrl = `${window.location.origin}/v1`;
   const isRunning = host?.state === "running";
 
@@ -50,6 +51,15 @@ export function PlaygroundView({
     const authHeader = settings?.apiKey ? ` -H "Authorization: Bearer ${settings.apiKey}"` : "";
     const apiKeyPy = settings?.apiKey || "not-needed";
     return {
+      harness: JSON.stringify(
+        {
+          baseURL: baseUrl,
+          model: activeModelId,
+          apiKey: apiKeyPy,
+        },
+        null,
+        2
+      ),
       curl: `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json"${authHeader} \\\n  -d '{\n    "model": "${activeModelId}",\n    "messages": [{"role": "user", "content": "Hello!"}],\n    "stream": true\n  }'`,
       python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${baseUrl}", api_key="${apiKeyPy}")\nresp = client.chat.completions.create(\n    model="${activeModelId}",\n    messages=[{"role": "user", "content": "Explain MTP decoding."}],\n    stream=True,\n)\nfor chunk in resp:\n    print(chunk.choices[0].delta.content or "", end="", flush=True)`,
       ts: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${baseUrl}", apiKey: "${apiKeyPy}" });\nconst stream = await client.chat.completions.create({\n  model: "${activeModelId}",\n  messages: [{ role: "user", content: "Hello from TypeScript!" }],\n  stream: true,\n});\nfor await (const chunk of stream) {\n  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");\n}`,
@@ -221,6 +231,25 @@ export function PlaygroundView({
           </label>
           <button
             type="button"
+            onClick={async () => {
+              await navigator.clipboard.writeText(activeModelId);
+              setCopiedId(true);
+              setTimeout(() => setCopiedId(false), 1500);
+            }}
+            title={`Copy Model ID (${activeModelId})`}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-pink-500/40 bg-pink-500/10 px-2.5 py-1.5 font-mono text-pink-200 hover:bg-pink-500/20"
+          >
+            {copiedId ? (
+              <Check className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            <span className="max-w-[180px] truncate">
+              {copiedId ? "Copied ID" : activeModelId}
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={() => setShowSnippets((v) => !v)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-slate-200 hover:border-slate-600"
           >
@@ -242,7 +271,7 @@ export function PlaygroundView({
         <div className="rounded-xl border border-slate-800 bg-[#0e131d] p-3">
           <div className="mb-2 flex items-center justify-between">
             <div className="flex gap-1 text-xs">
-              {(["curl", "python", "ts"] as const).map((t) => (
+              {(["harness", "curl", "python", "ts"] as const).map((t) => (
                 <button
                   key={t}
                   type="button"
