@@ -1221,8 +1221,32 @@ export function ModelsView({
                                       ? `${c.mtpAcceptanceRatePct.toFixed(1)}%`
                                       : "—"}
                                   </td>
-                                  <td className="py-1.5 pr-2 text-right font-mono text-slate-300">
-                                    {c.avgGpuPowerW !== null ? `${c.avgGpuPowerW} W` : "—"}
+                                  <td
+                                    className="py-1.5 pr-2 text-right font-mono text-slate-300"
+                                    title={
+                                      c.avgCpuPowerW !== null && c.avgCpuPowerW !== undefined
+                                        ? `GPU ${c.avgGpuPowerW ?? "—"} W + CPU ${c.avgCpuPowerW} W${
+                                            c.tokPerWatt ? ` · ${c.tokPerWatt.toFixed(2)} tok/W` : ""
+                                          }`
+                                        : c.tokPerWatt
+                                        ? `${c.tokPerWatt.toFixed(2)} tok/W`
+                                        : undefined
+                                    }
+                                  >
+                                    {(() => {
+                                      const totalW = c.avgTotalPowerW ?? c.avgGpuPowerW;
+                                      if (totalW === null || totalW === undefined) return "—";
+                                      return (
+                                        <>
+                                          <span>{totalW} W</span>
+                                          {c.avgCpuPowerW !== null && c.avgCpuPowerW !== undefined && (
+                                            <span className="ml-1 text-[10px] text-slate-500">
+                                              ({c.avgGpuPowerW ?? 0}+{c.avgCpuPowerW})
+                                            </span>
+                                          )}
+                                        </>
+                                      );
+                                    })()}
                                   </td>
                                   <td className="py-1.5 text-right font-mono font-semibold text-white">
                                     {c.score !== null ? c.score.toFixed(1) : "—"}

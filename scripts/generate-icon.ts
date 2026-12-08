@@ -44,19 +44,17 @@ function inRoundedRect(nx: number, ny: number, half: number, radius: number): bo
   return dx * dx + dy * dy <= radius * radius;
 }
 
-function inLhGlyph(nx: number, ny: number): boolean {
-  // 'L' stem + base
-  if (nx >= 13.5 && nx <= 18.7 && ny >= 21.0 && ny <= 43.0) return true;
-  if (nx >= 13.5 && nx <= 29.5 && ny >= 37.8 && ny <= 43.0) return true;
-  // 'H' left stem, right stem, crossbar
-  if (nx >= 33.5 && nx <= 38.7 && ny >= 21.0 && ny <= 43.0) return true;
-  if (nx >= 45.3 && nx <= 50.5 && ny >= 21.0 && ny <= 43.0) return true;
-  if (nx >= 33.5 && nx <= 50.5 && ny >= 29.4 && ny <= 34.6) return true;
+function inTachyonGlyph(nx: number, ny: number): boolean {
+  const sx = nx - (32 - ny) * 0.16;
+  // Forward-swept top bar
+  if (ny >= 16.5 && ny <= 24.0 && sx >= 14.5 && sx <= 49.5) return true;
+  // Forward-swept stem
+  if (ny >= 24.0 && ny <= 48.5 && sx >= 28.0 && sx <= 36.0) return true;
   return false;
 }
 
 /**
- * Generates an RGBA PNG buffer of size x size matching assets/icon.svg (#db2777 + white "LH").
+ * Generates an RGBA PNG buffer of size x size matching assets/icon.svg (#ec4899->#be185d + white "T").
  */
 export function generatePngBuffer(size: number): Buffer {
   const stride = size * 4 + 1;
@@ -67,6 +65,11 @@ export function generatePngBuffer(size: number): Buffer {
   for (let y = 0; y < size; y++) {
     const rowStart = y * stride;
     raw[rowStart] = 0; // PNG filter type 0 (None)
+    const gradT = size > 1 ? y / (size - 1) : 0;
+    const bgR = 236 + (190 - 236) * gradT;
+    const bgG = 72 + (24 - 72) * gradT;
+    const bgB = 153 + (93 - 153) * gradT;
+
     for (let x = 0; x < size; x++) {
       let bgHits = 0;
       let fgHits = 0;
@@ -76,7 +79,7 @@ export function generatePngBuffer(size: number): Buffer {
           const nx = ((x + (sx + 0.5) / samples) / size) * 64;
           if (inRoundedRect(nx, ny, 31.5, 14.0)) {
             bgHits += 1;
-            if (inLhGlyph(nx, ny)) {
+            if (inTachyonGlyph(nx, ny)) {
               fgHits += 1;
             }
           }
@@ -86,10 +89,10 @@ export function generatePngBuffer(size: number): Buffer {
       const bgAlpha = bgHits * invSamples2;
       const fgMix = bgHits > 0 ? fgHits / bgHits : 0;
 
-      // Pink #db2777 = rgb(219, 39, 119), blended cleanly toward white #ffffff for glyph coverage
-      const r = Math.round(219 + (255 - 219) * fgMix);
-      const g = Math.round(39 + (255 - 39) * fgMix);
-      const b = Math.round(119 + (255 - 119) * fgMix);
+      // Vertical pink gradient blended cleanly toward white #ffffff for glyph coverage
+      const r = Math.round(bgR + (255 - bgR) * fgMix);
+      const g = Math.round(bgG + (255 - bgG) * fgMix);
+      const b = Math.round(bgB + (255 - bgB) * fgMix);
       const a = Math.round(bgAlpha * 255);
 
       const offset = rowStart + 1 + x * 4;

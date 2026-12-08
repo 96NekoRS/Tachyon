@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getAssetsDir } from "../server/src/config.ts";
-import { closeDatabaseForTests } from "../server/src/db/database.ts";
+import { closeDatabaseForTests, initDatabase } from "../server/src/db/database.ts";
 import { createAppServer, type AppServerInstance } from "../server/src/index.ts";
 import {
   detectStandaloneBrowser,
@@ -41,18 +41,27 @@ describe("Desktop app launcher, icons, and PWA manifest", () => {
     expect(ico.readUInt16LE(2)).toBe(1);
     expect(ico.readUInt16LE(4)).toBe(6);
 
-    const tmpAssets = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-assets-"));
+    const tmpAssets = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-assets-"));
     tempDirs.push(tmpAssets);
     const paths = ensureAppIcons(tmpAssets);
     expect(fs.existsSync(paths.icoPath)).toBe(true);
     expect(fs.existsSync(paths.png192Path)).toBe(true);
     expect(fs.existsSync(paths.png512Path)).toBe(true);
+
+    // Verify legacy llama-host.db preservation when tachyon.db does not yet exist
+    const tmpLegacyData = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-legacy-db-"));
+    tempDirs.push(tmpLegacyData);
+    fs.writeFileSync(path.join(tmpLegacyData, "llama-host.db"), "");
+    initDatabase(tmpLegacyData);
+    expect(fs.existsSync(path.join(tmpLegacyData, "llama-host.db"))).toBe(true);
+    expect(fs.existsSync(path.join(tmpLegacyData, "tachyon.db"))).toBe(false);
+    closeDatabaseForTests();
   });
 
   test("serves standalone web app manifest and generated app icons over HTTP", async () => {
     ensureAppIcons(getAssetsDir());
 
-    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-manifest-"));
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-manifest-"));
     tempDirs.push(tmpRoot);
     const dataDir = path.join(tmpRoot, "data");
     const modelsDir = path.join(tmpRoot, "models");
@@ -73,7 +82,7 @@ describe("Desktop app launcher, icons, and PWA manifest", () => {
       display: string;
       icons: Array<{ src: string }>;
     };
-    expect(manifest.name).toBe("llama host");
+    expect(manifest.name).toBe("Tachyon");
     expect(manifest.display).toBe("standalone");
     expect(manifest.icons.some((i) => i.src === "/assets/icon-192.png")).toBe(true);
 
@@ -95,7 +104,7 @@ describe("Desktop app launcher, icons, and PWA manifest", () => {
     );
     expect(macBrowser).toBe("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
 
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-stale-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-stale-"));
     tempDirs.push(tmpDir);
     const srcFile = path.join(tmpDir, "source.cs");
     const artifact = path.join(tmpDir, "app.exe");

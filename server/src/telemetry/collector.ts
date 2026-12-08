@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import type {
+  CpuPowerSource,
   CpuTelemetry,
   GpuTelemetry,
   MtpTelemetry,
@@ -54,6 +56,176 @@ interface CpuTimeSample {
   idle: number;
 }
 
+export interface WindowsEnergyMeterColumnMap {
+  pkgIndices: number[];
+  coreIndices: number[];
+  totalIndices: number[];
+}
+
+/**
+ * Splits one CSV line from Windows `typeperf`, stripping surrounding quotes.
+ */
+export function parseTypeperfCsvRow(line: string): string[] {
+  const cleaned = line.replace(/^\uFEFF/, "").trim();
+  if (!cleaned) return [];
+
+  const cells: string[] = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (ch === '"') {
+      if (inQuotes && cleaned[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      cells.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+/**
+ * Maps `typeperf "\Energy Meter(*)\Power"` header columns into package, core, and _Total buckets
+ * so package readings are summed without double-counting PP0/PP1 sub-domains.
+ */
+export function parseWindowsEnergyMeterHeader(line: string): WindowsEnergyMeterColumnMap | null {
+  if (!/PDH-CSV|\\Energy Meter\(/i.test(line)) return null;
+  const cols = parseTypeperfCsvRow(line);
+  if (cols.length < 2) return null;
+
+  const pkgIndices: number[] = [];
+  const coreIndices: number[] = [];
+  const totalIndices: number[] = [];
+
+  for (let i = 1; i < cols.length; i++) {
+    const col = cols[i];
+    if (!/energy meter/i.test(col)) continue;
+    const match = col.match(/\(([^)]+)\)/);
+    if (!match) continue;
+    const instance = match[1].trim();
+
+    if (/_pkg$/i.test(instance) || /^rapl_package\d+$/i.test(instance) || /^package\d+$/i.test(instance)) {
+      pkgIndices.push(i);
+    } else if (/^_(total)$/i.test(instance)) {
+      totalIndices.push(i);
+    } else if (/(_pp0|_core)$/i.test(instance)) {
+      coreIndices.push(i);
+    }
+  }
+
+  if (pkgIndices.length === 0 && coreIndices.length === 0 && totalIndices.length === 0) {
+    return null;
+  }
+
+  return { pkgIndices, coreIndices, totalIndices };
+}
+
+function parseLocaleSafeNumber(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return Number.NaN;
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    return Number.parseFloat(trimmed);
+  }
+  if (/^-?\d+,\d+$/.test(trimmed)) {
+    return Number.parseFloat(trimmed.replace(",", "."));
+  }
+  return Number.NaN;
+}
+
+/**
+ * Parses one `typeperf` Energy Meter sample row from milliwatts into summed CPU Watts (0.1W precision).
+ */
+export function parseWindowsEnergyMeterSample(
+  line: string,
+  colMap: WindowsEnergyMeterColumnMap
+): number | null {
+  const trimmed = line.trim();
+  if (!trimmed || /PDH-CSV|Exiting|completed/i.test(trimmed)) {
+    return null;
+  }
+
+  const cols = parseTypeperfCsvRow(trimmed);
+  if (cols.length < 2) return null;
+
+  const usingTotalFallback =
+    colMap.pkgIndices.length === 0 && colMap.coreIndices.length === 0;
+  const indices =
+    colMap.pkgIndices.length > 0
+      ? colMap.pkgIndices
+      : colMap.coreIndices.length > 0
+      ? colMap.coreIndices
+      : colMap.totalIndices;
+
+  if (indices.length === 0) return null;
+
+  let sumMw = 0;
+  let validCount = 0;
+  for (const idx of indices) {
+    if (idx >= cols.length) continue;
+    const val = parseLocaleSafeNumber(cols[idx]);
+    if (Number.isFinite(val) && val >= 0 && val <= 5_000_000) {
+      sumMw += val;
+      validCount += 1;
+    }
+  }
+
+  if (validCount === 0) return null;
+  if (usingTotalFallback && sumMw <= 0) return null;
+
+  return Math.round((sumMw / 1000) * 10) / 10;
+}
+
+/**
+ * Combines GPU + CPU power telemetry, session Wh accumulators, and token/W efficiency metrics.
+ */
+export function computePowerTelemetry(input: {
+  gpuPowerW: number | null;
+  gpuPowerLimitW: number | null;
+  cpuPowerW: number | null;
+  cpuPowerSource: CpuPowerSource;
+  genTokPerSec: number;
+  sessionGpuEnergyWh: number;
+  sessionCpuEnergyWh: number;
+  sessionTotalEnergyWh: number;
+}): PowerTelemetry {
+  const hasAny = input.gpuPowerW !== null || input.cpuPowerW !== null;
+  const totalMeasuredPowerW = hasAny
+    ? Math.round(((input.gpuPowerW ?? 0) + (input.cpuPowerW ?? 0)) * 10) / 10
+    : null;
+
+  const tokPerWatt =
+    totalMeasuredPowerW !== null && totalMeasuredPowerW > 0 && input.genTokPerSec > 0
+      ? Math.round((input.genTokPerSec / totalMeasuredPowerW) * 1000) / 1000
+      : null;
+
+  const gpuTokPerWatt =
+    input.gpuPowerW !== null && input.gpuPowerW > 0 && input.genTokPerSec > 0
+      ? Math.round((input.gpuPowerW > 0 ? input.genTokPerSec / input.gpuPowerW : 0) * 1000) / 1000
+      : null;
+
+  return {
+    gpuPowerW: input.gpuPowerW,
+    gpuPowerLimitW: input.gpuPowerLimitW,
+    cpuPowerW: input.cpuPowerW,
+    cpuPowerSource: input.cpuPowerSource,
+    totalMeasuredPowerW,
+    sessionGpuEnergyWh: Math.round(input.sessionGpuEnergyWh * 1000) / 1000,
+    sessionCpuEnergyWh: Math.round(input.sessionCpuEnergyWh * 1000) / 1000,
+    sessionTotalEnergyWh: Math.round(input.sessionTotalEnergyWh * 1000) / 1000,
+    tokPerWatt,
+    gpuTokPerWatt,
+  };
+}
+
 export class TelemetryCollector {
   private hostManager: LlamaServerManager;
   private history: TelemetrySample[] = [];
@@ -61,10 +233,17 @@ export class TelemetryCollector {
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private gpuProc: ReturnType<typeof Bun.spawn> | null = null;
+  private gpuRestartTimer: ReturnType<typeof setTimeout> | null = null;
+  private cpuPowerProc: ReturnType<typeof Bun.spawn> | null = null;
+  private cpuPowerRestartTimer: ReturnType<typeof setTimeout> | null = null;
   private stopRequested = false;
   private gpuRestartDelayMs = 1000;
+  private cpuPowerRestartDelayMs = 1000;
+  private cpuPowerConsecutiveFailures = 0;
+  private cpuPowerEverReceivedHeader = false;
 
   private latestGpus = new Map<number, GpuTelemetry>();
+  private latestWindowsCpuPower: { watts: number; updatedAt: number } | null = null;
   private prevCpuTimes: CpuTimeSample[] = os.cpus().map((c) => ({ ...c.times }));
   private cpuModel: string = os.cpus()[0]?.model?.trim() || "Unknown CPU";
   private logicalCores: number = Math.max(1, os.cpus().length);
@@ -73,8 +252,10 @@ export class TelemetryCollector {
       ? Math.round(this.logicalCores * 0.67)
       : Math.max(1, Math.floor(this.logicalCores / 2));
 
-  private prevRaplEnergyUj: { value: number; at: number } | null = null;
+  private prevLinuxRapl = new Map<string, { energyUj: number; maxRangeUj: number; at: number }>();
   private sessionGpuEnergyWh = 0;
+  private sessionCpuEnergyWh = 0;
+  private sessionTotalEnergyWh = 0;
   private lastSampleAt = Date.now();
 
   // LLM throughput & session counters
@@ -103,11 +284,28 @@ export class TelemetryCollector {
     return this.history.length > 0 ? this.history[this.history.length - 1] : null;
   }
 
-  getLatestGpuStats(): { vramMiB: number | null; powerW: number | null } {
+  getLatestGpuStats(): {
+    vramMiB: number | null;
+    powerW: number | null;
+    cpuPowerW: number | null;
+    totalPowerW: number | null;
+  } {
+    const gpus = [...this.latestGpus.values()];
     const primary = this.latestGpus.get(0);
+    const hasGpuPower = gpus.some((g) => g.powerDrawW !== null);
+    const gpuPowerW = hasGpuPower
+      ? Math.round(gpus.reduce((sum, g) => sum + (g.powerDrawW ?? 0), 0) * 10) / 10
+      : null;
+    const cpuPwr = this.readCpuPowerW(Date.now());
+    const totalPowerW =
+      gpuPowerW !== null || cpuPwr.watts !== null
+        ? Math.round(((gpuPowerW ?? 0) + (cpuPwr.watts ?? 0)) * 10) / 10
+        : null;
     return {
       vramMiB: primary ? primary.memoryUsedMiB : null,
-      powerW: primary ? primary.powerDrawW : null,
+      powerW: gpuPowerW,
+      cpuPowerW: cpuPwr.watts,
+      totalPowerW,
     };
   }
 
@@ -154,7 +352,9 @@ export class TelemetryCollector {
   start(): void {
     if (this.timer) return;
     this.stopRequested = false;
+    this.cpuPowerConsecutiveFailures = 0;
     this.startGpuStream();
+    this.startCpuPowerStream();
     // Collect initial sample right away so history is non-empty immediately
     void this.collectSample();
     this.timer = setInterval(() => {
@@ -168,6 +368,14 @@ export class TelemetryCollector {
       clearInterval(this.timer);
       this.timer = null;
     }
+    if (this.gpuRestartTimer) {
+      clearTimeout(this.gpuRestartTimer);
+      this.gpuRestartTimer = null;
+    }
+    if (this.cpuPowerRestartTimer) {
+      clearTimeout(this.cpuPowerRestartTimer);
+      this.cpuPowerRestartTimer = null;
+    }
     if (this.gpuProc) {
       try {
         this.gpuProc.kill();
@@ -175,6 +383,14 @@ export class TelemetryCollector {
         // ignore
       }
       this.gpuProc = null;
+    }
+    if (this.cpuPowerProc) {
+      try {
+        this.cpuPowerProc.kill();
+      } catch {
+        // ignore
+      }
+      this.cpuPowerProc = null;
     }
   }
 
@@ -189,7 +405,7 @@ export class TelemetryCollector {
           "-l",
           "1",
         ],
-        { stdout: "pipe", stderr: "pipe" }
+        { stdout: "pipe", stderr: "pipe", windowsHide: true }
       );
       this.gpuProc = proc;
       this.gpuRestartDelayMs = 1000;
@@ -225,11 +441,83 @@ export class TelemetryCollector {
         if (!this.stopRequested) {
           const delay = this.gpuRestartDelayMs;
           this.gpuRestartDelayMs = Math.min(15000, this.gpuRestartDelayMs * 2);
-          setTimeout(() => this.startGpuStream(), delay);
+          this.gpuRestartTimer = setTimeout(() => {
+            this.gpuRestartTimer = null;
+            this.startGpuStream();
+          }, delay);
         }
       });
     } catch {
       // nvidia-smi unavailable
+    }
+  }
+
+  private startCpuPowerStream(): void {
+    if (process.platform !== "win32" || this.stopRequested || this.cpuPowerProc) return;
+    try {
+      const proc = Bun.spawn(["typeperf", "\\Energy Meter(*)\\Power", "-si", "1"], {
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      });
+      this.cpuPowerProc = proc;
+
+      void (async () => {
+        if (!proc.stdout || typeof proc.stdout === "number") return;
+        const reader = proc.stdout.getReader();
+        const decoder = new TextDecoder();
+        let carry = "";
+        let colMap: WindowsEnergyMeterColumnMap | null = null;
+        try {
+          while (!this.stopRequested) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            carry += decoder.decode(value, { stream: true });
+            const lines = carry.split(/\r?\n/);
+            carry = lines.pop() ?? "";
+            for (const line of lines) {
+              if (!line.trim()) continue;
+              const headerMap = parseWindowsEnergyMeterHeader(line);
+              if (headerMap) {
+                colMap = headerMap;
+                this.cpuPowerEverReceivedHeader = true;
+                this.cpuPowerConsecutiveFailures = 0;
+                this.cpuPowerRestartDelayMs = 1000;
+                continue;
+              }
+              if (colMap) {
+                const watts = parseWindowsEnergyMeterSample(line, colMap);
+                if (watts !== null) {
+                  this.latestWindowsCpuPower = { watts, updatedAt: Date.now() };
+                }
+              }
+            }
+          }
+        } catch {
+          // stream ended
+        }
+      })();
+
+      void proc.exited.then(() => {
+        if (this.cpuPowerProc === proc) {
+          this.cpuPowerProc = null;
+        }
+        if (this.stopRequested) return;
+        if (!this.cpuPowerEverReceivedHeader) {
+          this.cpuPowerConsecutiveFailures += 1;
+          if (this.cpuPowerConsecutiveFailures >= 3) {
+            return;
+          }
+        }
+        const delay = this.cpuPowerRestartDelayMs;
+        this.cpuPowerRestartDelayMs = Math.min(15000, this.cpuPowerRestartDelayMs * 2);
+        this.cpuPowerRestartTimer = setTimeout(() => {
+          this.cpuPowerRestartTimer = null;
+          this.startCpuPowerStream();
+        }, delay);
+      });
+    } catch {
+      // typeperf unavailable
     }
   }
 
@@ -273,25 +561,80 @@ export class TelemetryCollector {
     return { usedBytes, totalBytes, freeBytes, usagePct };
   }
 
-  private readLinuxCpuPowerW(now: number): { watts: number | null; source: "rapl" | "unavailable" } {
+  private readLinuxCpuPowerW(now: number): { watts: number | null; source: CpuPowerSource } {
     if (process.platform !== "linux") {
       return { watts: null, source: "unavailable" };
     }
     try {
-      const raplPath = "/sys/class/powercap/intel-rapl:0/energy_uj";
-      if (!fs.existsSync(raplPath)) return { watts: null, source: "unavailable" };
-      const uj = Number.parseFloat(fs.readFileSync(raplPath, "utf8").trim());
-      if (!Number.isFinite(uj)) return { watts: null, source: "unavailable" };
-
-      if (this.prevRaplEnergyUj && now > this.prevRaplEnergyUj.at && uj >= this.prevRaplEnergyUj.value) {
-        const dtSec = (now - this.prevRaplEnergyUj.at) / 1000;
-        const dJ = (uj - this.prevRaplEnergyUj.value) / 1e6;
-        this.prevRaplEnergyUj = { value: uj, at: now };
-        return { watts: Math.round((dJ / dtSec) * 10) / 10, source: "rapl" };
+      const roots = ["/sys/class/powercap", "/sys/class/powercap/intel-rapl"];
+      const pkgDirs: string[] = [];
+      for (const root of roots) {
+        if (!fs.existsSync(root)) continue;
+        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+          if (/^intel-rapl:\d+$/.test(entry.name)) {
+            pkgDirs.push(path.join(root, entry.name));
+          }
+        }
       }
-      this.prevRaplEnergyUj = { value: uj, at: now };
+      const uniquePkgDirs = [...new Set(pkgDirs)];
+      if (uniquePkgDirs.length === 0) {
+        return { watts: null, source: "unavailable" };
+      }
+
+      let totalWatts = 0;
+      let measuredCount = 0;
+
+      for (const pkgDir of uniquePkgDirs) {
+        const energyPath = path.join(pkgDir, "energy_uj");
+        if (!fs.existsSync(energyPath)) continue;
+        const uj = Number.parseFloat(fs.readFileSync(energyPath, "utf8").trim());
+        if (!Number.isFinite(uj)) continue;
+
+        let maxRangeUj = 0;
+        const maxRangePath = path.join(pkgDir, "max_energy_range_uj");
+        if (fs.existsSync(maxRangePath)) {
+          const parsedMax = Number.parseFloat(fs.readFileSync(maxRangePath, "utf8").trim());
+          if (Number.isFinite(parsedMax) && parsedMax > 0) maxRangeUj = parsedMax;
+        }
+
+        const prev = this.prevLinuxRapl.get(pkgDir);
+        this.prevLinuxRapl.set(pkgDir, { energyUj: uj, maxRangeUj, at: now });
+
+        if (!prev || now <= prev.at) continue;
+        const dtSec = (now - prev.at) / 1000;
+        if (dtSec <= 0) continue;
+
+        let dUj: number | null = null;
+        if (uj >= prev.energyUj) {
+          dUj = uj - prev.energyUj;
+        } else if (prev.maxRangeUj > prev.energyUj) {
+          dUj = prev.maxRangeUj - prev.energyUj + uj;
+        }
+
+        if (dUj !== null) {
+          totalWatts += dUj / 1e6 / dtSec;
+          measuredCount += 1;
+        }
+      }
+
+      if (measuredCount > 0) {
+        return { watts: Math.round(totalWatts * 10) / 10, source: "rapl" };
+      }
     } catch {
       // unprivileged read denied
+    }
+    return { watts: null, source: "unavailable" };
+  }
+
+  private readCpuPowerW(now: number): { watts: number | null; source: CpuPowerSource } {
+    if (process.platform === "win32") {
+      if (this.latestWindowsCpuPower && now - this.latestWindowsCpuPower.updatedAt <= 6000) {
+        return { watts: this.latestWindowsCpuPower.watts, source: "windows-emi" };
+      }
+      return { watts: null, source: "unavailable" };
+    }
+    if (process.platform === "linux") {
+      return this.readLinuxCpuPowerW(now);
     }
     return { watts: null, source: "unavailable" };
   }
@@ -374,43 +717,40 @@ export class TelemetryCollector {
       this.peakGenTokPerSec = genTokPerSec;
     }
 
-    // Power & efficiency
-    const gpuPowerW = gpus.length > 0
-      ? gpus.reduce((sum, g) => sum + (g.powerDrawW ?? 0), 0)
-      : null;
-    const effectiveGpuPowerW =
-      gpuPowerW !== null && gpus.some((g) => g.powerDrawW !== null)
-        ? Math.round(gpuPowerW * 10) / 10
+    // Power & efficiency (GPU + CPU combined)
+    const gpuPowerW =
+      gpus.length > 0 && gpus.some((g) => g.powerDrawW !== null)
+        ? Math.round(gpus.reduce((sum, g) => sum + (g.powerDrawW ?? 0), 0) * 10) / 10
         : null;
     const gpuPowerLimitW =
       gpus.length > 0 && gpus.some((g) => g.powerLimitW !== null)
         ? Math.round(gpus.reduce((sum, g) => sum + (g.powerLimitW ?? 0), 0) * 10) / 10
         : null;
 
-    if (effectiveGpuPowerW !== null) {
-      this.sessionGpuEnergyWh += (effectiveGpuPowerW * dtSec) / 3600;
+    const cpuPwr = this.readCpuPowerW(now);
+    const totalPowerNowW =
+      gpuPowerW !== null || cpuPwr.watts !== null ? (gpuPowerW ?? 0) + (cpuPwr.watts ?? 0) : null;
+
+    if (gpuPowerW !== null) {
+      this.sessionGpuEnergyWh += (gpuPowerW * dtSec) / 3600;
+    }
+    if (cpuPwr.watts !== null) {
+      this.sessionCpuEnergyWh += (cpuPwr.watts * dtSec) / 3600;
+    }
+    if (totalPowerNowW !== null) {
+      this.sessionTotalEnergyWh += (totalPowerNowW * dtSec) / 3600;
     }
 
-    const cpuPwr = this.readLinuxCpuPowerW(now);
-    const totalMeasuredPowerW =
-      effectiveGpuPowerW !== null
-        ? Math.round((effectiveGpuPowerW + (cpuPwr.watts ?? 0)) * 10) / 10
-        : cpuPwr.watts;
-
-    const tokPerWatt =
-      effectiveGpuPowerW !== null && effectiveGpuPowerW > 0 && genTokPerSec > 0
-        ? Math.round((genTokPerSec / effectiveGpuPowerW) * 1000) / 1000
-        : null;
-
-    const power: PowerTelemetry = {
-      gpuPowerW: effectiveGpuPowerW,
+    const power: PowerTelemetry = computePowerTelemetry({
+      gpuPowerW,
       gpuPowerLimitW,
       cpuPowerW: cpuPwr.watts,
       cpuPowerSource: cpuPwr.source,
-      totalMeasuredPowerW,
-      sessionGpuEnergyWh: Math.round(this.sessionGpuEnergyWh * 1000) / 1000,
-      tokPerWatt,
-    };
+      genTokPerSec,
+      sessionGpuEnergyWh: this.sessionGpuEnergyWh,
+      sessionCpuEnergyWh: this.sessionCpuEnergyWh,
+      sessionTotalEnergyWh: this.sessionTotalEnergyWh,
+    });
 
     const mtp: MtpTelemetry = {
       enabled: Boolean(activeConfig?.mtpEnabled),

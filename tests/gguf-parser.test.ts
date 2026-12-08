@@ -86,7 +86,7 @@ function buildSyntheticGguf(kvs: KvEntry[], tensors: TensorSpec[]): Uint8Array {
 
 const tempDirs: string[] = [];
 function makeTempDir(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-gguf-"));
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-gguf-"));
   tempDirs.push(d);
   return d;
 }

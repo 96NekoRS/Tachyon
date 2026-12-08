@@ -1,7 +1,7 @@
 {
-  "name": "llama host",
-  "short_name": "llama host",
-  "description": "Local CUDA 13 LLM host with Qwen4 MTP, PLE n-gram streaming, and telemetry.",
+  "name": "Tachyon",
+  "short_name": "Tachyon",
+  "description": "Local CUDA 13 LLM host with Qwen4 MTP, PLE n-gram disk streaming, context compression, and GPU+CPU power telemetry.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#080a0f",

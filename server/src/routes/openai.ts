@@ -26,7 +26,7 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key",
   "Access-Control-Expose-Headers":
-    "X-Llama-Host-Cached-Tokens, X-Llama-Host-Context-Compressed, X-Llama-Host-Context-Original-Tokens, X-Llama-Host-Context-Compressed-Tokens, X-Llama-Host-Context-Stage",
+    "X-Tachyon-Cached-Tokens, X-Tachyon-Context-Compressed, X-Tachyon-Context-Original-Tokens, X-Tachyon-Context-Compressed-Tokens, X-Tachyon-Context-Stage",
 };
 
 const REASONING_NAME_RE = /deepseek|qwen3|qwen4|qwq|r1|think|reason|gemma-?4|gpt-oss/i;
@@ -106,7 +106,7 @@ function toOpenAiModelObject(
     id: effectiveId,
     object: "model",
     created: Math.floor(m.modifiedAt / 1000),
-    owned_by: "llama-host",
+    owned_by: "tachyon",
     capabilities: {
       reasoning: reasoningSupported,
       tool_calling: true,
@@ -513,7 +513,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
           id: activeId,
           object: "model",
           created: Math.floor((host.readyAt ?? Date.now()) / 1000),
-          owned_by: "llama-host",
+          owned_by: "tachyon",
           capabilities: {
             reasoning: reasoningSupported,
             tool_calling: true,
@@ -563,7 +563,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
           id: activeId,
           object: "model",
           created: Math.floor((host.readyAt ?? Date.now()) / 1000),
-          owned_by: "llama-host",
+          owned_by: "tachyon",
           capabilities: {
             reasoning: reasoningSupported,
             tool_calling: true,
@@ -592,7 +592,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       const detail =
         host.state === "loading"
           ? "Model is currently loading into VRAM. Please retry shortly."
-          : "No model is currently running in llama-host. Start a model in the UI or via POST /api/host/start.";
+          : "No model is currently running in Tachyon. Start a model in the UI or via POST /api/host/start.";
       return jsonError(503, detail, "server_error", "model_not_loaded");
     }
 
@@ -749,14 +749,14 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
 
     const compressionHeaders: Record<string, string> = {};
     if (compressionInfo?.compressed) {
-      compressionHeaders["X-Llama-Host-Context-Compressed"] = "true";
-      compressionHeaders["X-Llama-Host-Context-Original-Tokens"] = String(
+      compressionHeaders["X-Tachyon-Context-Compressed"] = "true";
+      compressionHeaders["X-Tachyon-Context-Original-Tokens"] = String(
         compressionInfo.originalTokens
       );
-      compressionHeaders["X-Llama-Host-Context-Compressed-Tokens"] = String(
+      compressionHeaders["X-Tachyon-Context-Compressed-Tokens"] = String(
         compressionInfo.compressedTokens
       );
-      compressionHeaders["X-Llama-Host-Context-Stage"] = compressionInfo.stage;
+      compressionHeaders["X-Tachyon-Context-Stage"] = compressionInfo.stage;
     }
 
     if (!upstreamRes.ok || !isStream || !upstreamRes.body) {
@@ -854,7 +854,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
           "Content-Type": upstreamRes.headers.get("content-type") || "application/json",
           ...CORS_HEADERS,
           ...compressionHeaders,
-          ...(cachedTokens > 0 ? { "X-Llama-Host-Cached-Tokens": String(cachedTokens) } : {}),
+          ...(cachedTokens > 0 ? { "X-Tachyon-Cached-Tokens": String(cachedTokens) } : {}),
         },
       });
     }

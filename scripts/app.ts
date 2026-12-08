@@ -231,8 +231,8 @@ async function main() {
     runChecked([process.execPath, "run", "build"], PROJECT_ROOT);
   }
 
-  const desktopExe = path.join(PROJECT_ROOT, "desktop", "dist", "LlamaHost.exe");
-  const desktopCsproj = path.join(PROJECT_ROOT, "desktop", "LlamaHost.csproj");
+  const desktopExe = path.join(PROJECT_ROOT, "desktop", "dist", "tachyon", "Tachyon.exe");
+  const desktopCsproj = path.join(PROJECT_ROOT, "desktop", "Tachyon.csproj");
   const dotnetBin = Bun.which("dotnet");
 
   if (process.platform === "win32" && fs.existsSync(desktopCsproj)) {
@@ -249,11 +249,11 @@ async function main() {
     if (needDesktopBuild) {
       if (!dotnetBin) {
         if (opts.buildOnly) {
-          throw new Error("dotnet SDK is required to build desktop/LlamaHost.csproj");
+          throw new Error("dotnet SDK is required to build desktop/Tachyon.csproj");
         }
         console.warn("[app] dotnet not found; falling back to standalone browser window.");
       } else {
-        console.log("[app] Publishing native Windows app (desktop/dist/LlamaHost.exe)...");
+        console.log("[app] Publishing native Windows app (desktop/dist/tachyon/Tachyon.exe)...");
         runChecked(
           [
             dotnetBin,
@@ -262,7 +262,7 @@ async function main() {
             "-c",
             "Release",
             "-o",
-            path.join(PROJECT_ROOT, "desktop", "dist"),
+            path.join(PROJECT_ROOT, "desktop", "dist", "tachyon"),
             "--no-self-contained",
           ],
           PROJECT_ROOT
@@ -335,10 +335,10 @@ async function main() {
       throw new Error(`Desktop app exited immediately with code ${res.exitedCode} (${desktopExe})`);
     }
     if (res.exitedCode === 0) {
-      console.log("[app] Focused existing llama host desktop window.");
+      console.log("[app] Focused existing Tachyon desktop window.");
     } else {
       console.log(
-        `[app] Launched llama host desktop app (${desktopExe}${res.pid ? `, pid ${res.pid}` : ""})`
+        `[app] Launched Tachyon desktop app (${desktopExe}${res.pid ? `, pid ${res.pid}` : ""})`
       );
     }
     return;
@@ -352,16 +352,20 @@ async function main() {
       ["run", "server/src/index.ts"],
       {
         cwd: PROJECT_ROOT,
-        env: { ...process.env, LLAMA_HOST_PORT: String(effectivePort) },
+        env: {
+          ...process.env,
+          TACHYON_PORT: String(effectivePort),
+          LLAMA_HOST_PORT: String(effectivePort),
+        },
         windowsHide: true,
       }
     );
     if (serverRes.exitedCode !== null && serverRes.exitedCode !== 0) {
-      throw new Error(`llama-host backend exited immediately with code ${serverRes.exitedCode}`);
+      throw new Error(`Tachyon backend exited immediately with code ${serverRes.exitedCode}`);
     }
     const ok = await waitForHttpOk(`${baseUrl}/health`, 15_000);
     if (!ok) {
-      throw new Error(`Timed out waiting for llama-host backend at ${baseUrl}/health`);
+      throw new Error(`Timed out waiting for Tachyon backend at ${baseUrl}/health`);
     }
   }
 

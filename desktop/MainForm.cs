@@ -4,7 +4,7 @@ using System.Text;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
-namespace LlamaHost.Desktop;
+namespace Tachyon.Desktop;
 
 internal sealed class MainForm : Form
 {
@@ -39,7 +39,7 @@ internal sealed class MainForm : Form
         _options = options;
         _showWindowEvent = showWindowEvent;
 
-        Text = "llama host";
+        Text = "Tachyon";
         Size = new Size(1440, 900);
         MinimumSize = new Size(960, 620);
         StartPosition = FormStartPosition.CenterScreen;
@@ -75,7 +75,7 @@ internal sealed class MainForm : Form
 
         var badgeLabel = new Label
         {
-            Text = "LH",
+            Text = "T",
             Width = 56,
             Height = 56,
             TextAlign = ContentAlignment.MiddleCenter,
@@ -88,7 +88,7 @@ internal sealed class MainForm : Form
 
         _statusLabel = new Label
         {
-            Text = "Starting llama host...",
+            Text = "Starting Tachyon...",
             AutoSize = true,
             ForeColor = Color.White,
             Font = new Font("Segoe UI", 13, FontStyle.Bold),
@@ -144,7 +144,7 @@ internal sealed class MainForm : Form
 
         // System tray menu & icon
         var menu = new ContextMenuStrip();
-        var openItem = new ToolStripMenuItem("Open llama host", null, (_, _) => RestoreFromTray())
+        var openItem = new ToolStripMenuItem("Open Tachyon", null, (_, _) => RestoreFromTray())
         {
             Font = new Font(Font, FontStyle.Bold),
         };
@@ -161,7 +161,7 @@ internal sealed class MainForm : Form
         {
             Enabled = false,
         };
-        var quitItem = new ToolStripMenuItem("Quit llama host", null, (_, _) => QuitApplication());
+        var quitItem = new ToolStripMenuItem("Quit Tachyon", null, (_, _) => QuitApplication());
 
         menu.Items.Add(openItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -174,7 +174,7 @@ internal sealed class MainForm : Form
 
         _trayIcon = new NotifyIcon
         {
-            Text = "llama host",
+            Text = "Tachyon",
             Icon = _appIcon ?? SystemIcons.Application,
             ContextMenuStrip = menu,
             Visible = true,
@@ -300,7 +300,7 @@ internal sealed class MainForm : Form
         try
         {
             Clipboard.SetText($"http://localhost:{_options.Port}/v1");
-            _trayIcon.ShowBalloonTip(1800, "llama host", $"Copied http://localhost:{_options.Port}/v1", ToolTipIcon.Info);
+            _trayIcon.ShowBalloonTip(1800, "Tachyon", $"Copied http://localhost:{_options.Port}/v1", ToolTipIcon.Info);
         }
         catch
         {
@@ -329,7 +329,7 @@ internal sealed class MainForm : Form
 
         try
         {
-            _statusLabel.Text = "Starting llama host...";
+            _statusLabel.Text = "Starting Tachyon...";
             _detailLabel.Text = "Preparing Edge WebView2 runtime...";
 
             if (_webView.CoreWebView2 is null)
@@ -395,7 +395,7 @@ internal sealed class MainForm : Form
                 var healthy = await IsBackendHealthyAsync(targetUrl);
                 if (!healthy)
                 {
-                    _detailLabel.Text = $"Launching llama-host backend on port {_options.Port}...";
+                    _detailLabel.Text = $"Launching Tachyon backend on port {_options.Port}...";
                     var started = await StartManagedBackendAsync(targetUrl);
                     if (!started)
                     {
@@ -456,6 +456,7 @@ internal sealed class MainForm : Form
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
+        psi.Environment["TACHYON_PORT"] = _options.Port.ToString();
         psi.Environment["LLAMA_HOST_PORT"] = _options.Port.ToString();
 
         var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
@@ -489,7 +490,7 @@ internal sealed class MainForm : Form
             await Task.Delay(200);
         }
 
-        RecordLog("Timed out waiting for /health on llama-host backend.");
+        RecordLog("Timed out waiting for /health on Tachyon backend.");
         return false;
     }
 
@@ -585,7 +586,7 @@ internal sealed class MainForm : Form
                 _shownTrayBalloon = true;
                 _trayIcon.ShowBalloonTip(
                     2500,
-                    "llama host is running in the tray",
+                    "Tachyon is running in the tray",
                     $"OpenAI API remains active on http://localhost:{_options.Port}/v1",
                     ToolTipIcon.Info);
             }

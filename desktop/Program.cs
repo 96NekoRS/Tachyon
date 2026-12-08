@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-namespace LlamaHost.Desktop;
+namespace Tachyon.Desktop;
 
 internal sealed record LaunchOptions(
     string ProjectRoot,
@@ -13,8 +13,8 @@ internal sealed record LaunchOptions(
 
 internal static class Program
 {
-    private const string SingleInstanceMutexName = @"Local\LlamaHostDesktopSingleInstance";
-    internal const string ShowWindowEventName = @"Local\LlamaHostDesktopShowWindow";
+    private const string SingleInstanceMutexName = @"Local\TachyonDesktopSingleInstance";
+    internal const string ShowWindowEventName = @"Local\TachyonDesktopShowWindow";
 
     [STAThread]
     private static int Main(string[] args)
@@ -80,8 +80,8 @@ internal static class Program
         if (string.IsNullOrEmpty(projectRoot))
         {
             MessageBox.Show(
-                "Unable to locate the llama-host project directory (expected package.json and server/src/index.ts).\n\nPass --project-dir <path> or run 'bun run app' inside the repository.",
-                "llama host",
+                "Unable to locate the Tachyon project directory (expected package.json and server/src/index.ts).\n\nPass --project-dir <path> or run 'bun run app' inside the repository.",
+                "Tachyon",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
             return 1;
@@ -91,7 +91,7 @@ internal static class Program
         {
             MessageBox.Show(
                 "Could not find bun.exe in PATH or %USERPROFILE%\\.bun\\bin\\bun.exe.",
-                "llama host",
+                "Tachyon",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
             return 1;
@@ -153,7 +153,7 @@ internal static class Program
     {
         var logPath = !string.IsNullOrWhiteSpace(projectRoot)
             ? Path.Combine(projectRoot, "data", "desktop-crash.log")
-            : Path.Combine(Path.GetTempPath(), "llama-host-desktop-crash.log");
+            : Path.Combine(Path.GetTempPath(), "tachyon-desktop-crash.log");
 
         try
         {
@@ -174,8 +174,8 @@ internal static class Program
         try
         {
             MessageBox.Show(
-                $"llama host failed to start:\n\n{ex.Message}\n\nDetails logged to:\n{logPath}",
-                "llama host",
+                $"Tachyon failed to start:\n\n{ex.Message}\n\nDetails logged to:\n{logPath}",
+                "Tachyon",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
         }
@@ -187,7 +187,9 @@ internal static class Program
 
     private static int? ParseEnvPort()
     {
-        var raw = Environment.GetEnvironmentVariable("LLAMA_HOST_PORT");
+        var raw =
+            Environment.GetEnvironmentVariable("TACHYON_PORT")
+            ?? Environment.GetEnvironmentVariable("LLAMA_HOST_PORT");
         return int.TryParse(raw, out var port) && port > 0 && port <= 65535 ? port : null;
     }
 
@@ -206,7 +208,9 @@ internal static class Program
             candidates.Add(Path.GetFullPath(explicitDir));
         }
 
-        var envDir = Environment.GetEnvironmentVariable("LLAMA_HOST_PROJECT_DIR");
+        var envDir =
+            Environment.GetEnvironmentVariable("TACHYON_PROJECT_DIR")
+            ?? Environment.GetEnvironmentVariable("LLAMA_HOST_PROJECT_DIR");
         if (!string.IsNullOrWhiteSpace(envDir))
         {
             candidates.Add(Path.GetFullPath(envDir));
@@ -235,7 +239,9 @@ internal static class Program
 
     private static string? FindBunExecutable()
     {
-        var envBun = Environment.GetEnvironmentVariable("LLAMA_HOST_BUN_PATH");
+        var envBun =
+            Environment.GetEnvironmentVariable("TACHYON_BUN_PATH")
+            ?? Environment.GetEnvironmentVariable("LLAMA_HOST_BUN_PATH");
         if (!string.IsNullOrWhiteSpace(envBun) && File.Exists(envBun))
         {
             return Path.GetFullPath(envBun);

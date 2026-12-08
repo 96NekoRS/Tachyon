@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
-$ExePath = Join-Path $ProjectRoot "desktop\dist\LlamaHost.exe"
+$ExePath = Join-Path $ProjectRoot "desktop\dist\tachyon\Tachyon.exe"
 $IconPath = Join-Path $ProjectRoot "assets\icon.ico"
 
 if ($Rebuild -or -not (Test-Path $ExePath)) {
@@ -20,7 +20,7 @@ $WshShell = New-Object -ComObject WScript.Shell
 
 $StartMenuDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs"
 New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
-$StartMenuLink = Join-Path $StartMenuDir "llama host.lnk"
+$StartMenuLink = Join-Path $StartMenuDir "Tachyon.lnk"
 
 $Shortcut = $WshShell.CreateShortcut($StartMenuLink)
 $Shortcut.TargetPath = $ExePath
@@ -29,13 +29,13 @@ $Shortcut.WorkingDirectory = $ProjectRoot
 if (Test-Path $IconPath) {
   $Shortcut.IconLocation = $IconPath
 }
-$Shortcut.Description = "llama host - Local CUDA 13 LLM Server"
+$Shortcut.Description = "Tachyon - Local CUDA 13 LLM Host"
 $Shortcut.Save()
 Write-Host "[shortcut] Created Start Menu shortcut: $StartMenuLink"
 
 if ($Desktop) {
   $DesktopDir = [Environment]::GetFolderPath("Desktop")
-  $DesktopLink = Join-Path $DesktopDir "llama host.lnk"
+  $DesktopLink = Join-Path $DesktopDir "Tachyon.lnk"
   $DShortcut = $WshShell.CreateShortcut($DesktopLink)
   $DShortcut.TargetPath = $ExePath
   $DShortcut.Arguments = "--project-dir `"$ProjectRoot`""
@@ -43,7 +43,7 @@ if ($Desktop) {
   if (Test-Path $IconPath) {
     $DShortcut.IconLocation = $IconPath
   }
-  $DShortcut.Description = "llama host - Local CUDA 13 LLM Server"
+  $DShortcut.Description = "Tachyon - Local CUDA 13 LLM Host"
   $DShortcut.Save()
   Write-Host "[shortcut] Created Desktop shortcut: $DesktopLink"
 }

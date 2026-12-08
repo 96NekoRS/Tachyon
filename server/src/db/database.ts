@@ -76,7 +76,7 @@ function defaultSettings(): AppSettings {
     customLlamaServerPath: process.env.LLAMA_SERVER_PATH || null,
     hostPort: getEnvHostPort() ?? 8080,
     internalPort: getEnvInternalPort() ?? 8081,
-    apiKey: process.env.LLAMA_HOST_API_KEY ?? "",
+    apiKey: process.env.TACHYON_API_KEY ?? process.env.LLAMA_HOST_API_KEY ?? "",
     lastModelPath: null,
     autoOptimizeVramMode: "free",
     autoOptimizeHeadroomMiB: 1024,
@@ -91,7 +91,10 @@ function defaultSettings(): AppSettings {
 export function initDatabase(customDataDir?: string): Database {
   const dir = customDataDir ? path.resolve(customDataDir) : getDataDir();
   fs.mkdirSync(dir, { recursive: true });
-  const targetPath = path.join(dir, "llama-host.db");
+  const primaryPath = path.join(dir, "tachyon.db");
+  const legacyPath = path.join(dir, "llama-host.db");
+  const targetPath =
+    !fs.existsSync(primaryPath) && fs.existsSync(legacyPath) ? legacyPath : primaryPath;
 
   if (db && currentDbPath === targetPath) {
     return db;
@@ -231,7 +234,9 @@ export function getSettings(): AppSettings {
   if (envHostPort !== null) merged.hostPort = envHostPort;
   const envInternalPort = getEnvInternalPort();
   if (envInternalPort !== null) merged.internalPort = envInternalPort;
-  if (process.env.LLAMA_HOST_API_KEY !== undefined) {
+  if (process.env.TACHYON_API_KEY !== undefined) {
+    merged.apiKey = process.env.TACHYON_API_KEY;
+  } else if (process.env.LLAMA_HOST_API_KEY !== undefined) {
     merged.apiKey = process.env.LLAMA_HOST_API_KEY;
   }
 

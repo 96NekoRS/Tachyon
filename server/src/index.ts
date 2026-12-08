@@ -224,7 +224,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
       return new Response(
         `<!doctype html><html><body style="background:#080a0f;color:#e5e7eb;font-family:system-ui;padding:2rem;">
-        <h2>llama-host API server running</h2>
+        <h2>Tachyon API server running</h2>
         <p>OpenAI-compatible base URL: <code>http://localhost:${srv.port}/v1</code></p>
         <p>Web UI bundle not built yet. Run <code>bun run build</code> or start Vite dev server via <code>bun run dev</code>.</p>
         </body></html>`,
@@ -271,14 +271,14 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 
 if (import.meta.main) {
   const app = createAppServer();
-  console.log(`[llama-host] Listening on ${app.url}`);
-  console.log(`[llama-host] OpenAI API available at ${app.url}/v1`);
+  console.log(`[tachyon] Listening on ${app.url}`);
+  console.log(`[tachyon] OpenAI API available at ${app.url}/v1`);
 
   let stopping = false;
   const onSignal = async (sig: string) => {
     if (stopping) return;
     stopping = true;
-    console.log(`\n[llama-host] Received ${sig}, shutting down cleanly...`);
+    console.log(`\n[tachyon] Received ${sig}, shutting down cleanly...`);
     await app.stop();
     process.exit(0);
   };

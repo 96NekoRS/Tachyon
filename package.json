@@ -1,6 +1,7 @@
 {
-  "name": "llama-host",
+  "name": "tachyon",
   "version": "1.0.0",
+  "description": "High-throughput local CUDA 13 LLM host with Qwen4 MTP, PLE n-gram disk streaming, context compression, and GPU+CPU power telemetry.",
   "private": true,
   "type": "module",
   "scripts": {

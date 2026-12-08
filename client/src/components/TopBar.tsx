@@ -119,11 +119,30 @@ export function TopBar({
               </span>
             </div>
             <div className="h-3 w-px bg-slate-800" />
-            <div>
+            <div
+              title={
+                latest.power.cpuPowerW !== null && latest.power.cpuPowerW !== undefined
+                  ? `Total System Power: ${(latest.power.totalMeasuredPowerW ?? 0).toFixed(
+                      1
+                    )} W (GPU ${
+                      latest.power.gpuPowerW !== null ? latest.power.gpuPowerW.toFixed(1) : "—"
+                    } W + CPU ${latest.power.cpuPowerW.toFixed(1)} W)`
+                  : "GPU Board Power Draw"
+              }
+            >
               <span className="text-slate-400">Power </span>
               <span className="font-mono font-semibold text-amber-300">
-                {latest.power.gpuPowerW !== null ? `${latest.power.gpuPowerW.toFixed(0)} W` : "—"}
+                {(() => {
+                  const totalW = latest.power.totalMeasuredPowerW ?? latest.power.gpuPowerW;
+                  return totalW !== null ? `${totalW.toFixed(0)} W` : "—";
+                })()}
               </span>
+              {latest.power.cpuPowerW !== null && latest.power.cpuPowerW !== undefined && (
+                <span className="ml-1 hidden font-mono text-[11px] text-slate-400 xl:inline">
+                  (G {latest.power.gpuPowerW !== null ? latest.power.gpuPowerW.toFixed(0) : "—"} · C{" "}
+                  {latest.power.cpuPowerW.toFixed(0)})
+                </span>
+              )}
             </div>
           </div>
         )}

@@ -18,8 +18,22 @@ export interface TrialExecutionOutcome {
   ttftMs: number;
   peakVramMiB: number | null;
   avgGpuPowerW: number | null;
+  avgCpuPowerW?: number | null;
+  avgTotalPowerW?: number | null;
   mtpAcceptanceRatePct: number | null;
   mtpMeanAcceptedLen: number | null;
+}
+
+export interface PowerStatsSample {
+  vramMiB: number | null;
+  powerW: number | null;
+  cpuPowerW?: number | null;
+  totalPowerW?: number | null;
+}
+
+function averageRounded(values: number[]): number | null {
+  if (values.length === 0) return null;
+  return Math.round((values.reduce((a, b) => a + b, 0) / values.length) * 10) / 10;
 }
 
 export type TrialRunner = (
@@ -130,11 +144,13 @@ export async function runLiveLlamaTrial(
   config: HostLaunchConfig,
   model: GgufModelInfo,
   signal: AbortSignal,
-  sampleGpuStats: () => { vramMiB: number | null; powerW: number | null }
+  sampleGpuStats: () => PowerStatsSample
 ): Promise<TrialExecutionOutcome> {
   const manager = new LlamaServerManager();
   let peakVramMiB: number | null = null;
-  const powerSamples: number[] = [];
+  const gpuPowerSamples: number[] = [];
+  const cpuPowerSamples: number[] = [];
+  const totalPowerSamples: number[] = [];
 
   const sampler = setInterval(() => {
     const g = sampleGpuStats();
@@ -142,7 +158,19 @@ export async function runLiveLlamaTrial(
       peakVramMiB = peakVramMiB === null ? g.vramMiB : Math.max(peakVramMiB, g.vramMiB);
     }
     if (g.powerW !== null && g.powerW > 0) {
-      powerSamples.push(g.powerW);
+      gpuPowerSamples.push(g.powerW);
+    }
+    if (g.cpuPowerW !== undefined && g.cpuPowerW !== null && g.cpuPowerW >= 0) {
+      cpuPowerSamples.push(g.cpuPowerW);
+    }
+    const sampleTotal =
+      g.totalPowerW !== undefined && g.totalPowerW !== null
+        ? g.totalPowerW
+        : g.powerW !== null || (g.cpuPowerW !== undefined && g.cpuPowerW !== null)
+        ? (g.powerW ?? 0) + (g.cpuPowerW ?? 0)
+        : null;
+    if (sampleTotal !== null && sampleTotal > 0) {
+      totalPowerSamples.push(sampleTotal);
     }
   }, 250);
 
@@ -272,10 +300,13 @@ export async function runLiveLlamaTrial(
       // ignore
     }
 
-    const avgGpuPowerW =
-      powerSamples.length > 0
-        ? Math.round((powerSamples.reduce((a, b) => a + b, 0) / powerSamples.length) * 10) / 10
-        : null;
+    const avgGpuPowerW = averageRounded(gpuPowerSamples);
+    const avgCpuPowerW = averageRounded(cpuPowerSamples);
+    const avgTotalPowerW =
+      averageRounded(totalPowerSamples) ??
+      (avgGpuPowerW !== null || avgCpuPowerW !== null
+        ? Math.round(((avgGpuPowerW ?? 0) + (avgCpuPowerW ?? 0)) * 10) / 10
+        : null);
 
     return {
       generationTokPerSec: Math.round((serverGenTokPerSec ?? fallbackGenRate) * 10) / 10,
@@ -283,6 +314,8 @@ export async function runLiveLlamaTrial(
       ttftMs: Math.round(ttftMs || totalMs),
       peakVramMiB,
       avgGpuPowerW,
+      avgCpuPowerW,
+      avgTotalPowerW,
       mtpAcceptanceRatePct,
       mtpMeanAcceptedLen,
     };
@@ -348,7 +381,7 @@ export class BenchmarkAutoTuner {
     internalPort: number;
     hostManager: LlamaServerManager;
     binaryPath: string | null;
-    sampleGpuStats: () => { vramMiB: number | null; powerW: number | null };
+    sampleGpuStats: () => PowerStatsSample;
     trialRunner?: TrialRunner;
   }): Promise<BenchmarkStatus> {
     if (this.status.running) {
@@ -387,6 +420,8 @@ export class BenchmarkAutoTuner {
       ttftMs: null,
       peakVramMiB: null,
       avgGpuPowerW: null,
+      avgCpuPowerW: null,
+      avgTotalPowerW: null,
       tokPerWatt: null,
       mtpAcceptanceRatePct: null,
       mtpMeanAcceptedLen: null,
@@ -432,10 +467,18 @@ export class BenchmarkAutoTuner {
           cand.promptTokPerSec = outcome.promptTokPerSec;
           cand.ttftMs = outcome.ttftMs;
           cand.peakVramMiB = outcome.peakVramMiB;
+          const avgCpuPowerW = outcome.avgCpuPowerW ?? null;
+          const avgTotalPowerW =
+            outcome.avgTotalPowerW ??
+            (outcome.avgGpuPowerW !== null || avgCpuPowerW !== null
+              ? Math.round(((outcome.avgGpuPowerW ?? 0) + (avgCpuPowerW ?? 0)) * 10) / 10
+              : null);
           cand.avgGpuPowerW = outcome.avgGpuPowerW;
+          cand.avgCpuPowerW = avgCpuPowerW;
+          cand.avgTotalPowerW = avgTotalPowerW;
           cand.tokPerWatt =
-            outcome.avgGpuPowerW && outcome.avgGpuPowerW > 0
-              ? Math.round((outcome.generationTokPerSec / outcome.avgGpuPowerW) * 1000) / 1000
+            avgTotalPowerW && avgTotalPowerW > 0
+              ? Math.round((outcome.generationTokPerSec / avgTotalPowerW) * 1000) / 1000
               : null;
           cand.mtpAcceptanceRatePct = outcome.mtpAcceptanceRatePct;
           cand.mtpMeanAcceptedLen = outcome.mtpMeanAcceptedLen;

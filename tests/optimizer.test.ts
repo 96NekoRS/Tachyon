@@ -222,7 +222,7 @@ describe("Analytical auto-optimizer", () => {
 
   test("excludes 20GB embedded or external --ple n-gram table from VRAM and resident RAM via --lazy-mode on", () => {
     const hw = makeHardware(16303, 15400);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-ple-opt-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-ple-opt-"));
     tempDirs.push(dir);
     const externalPlePath = path.join(dir, "Qwen4-engram-Q8_0.gguf");
     // Write a sparse/truncated file of known size (8 MiB placeholder for external, test 20 GiB embedded first)

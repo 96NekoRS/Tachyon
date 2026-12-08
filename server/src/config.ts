@@ -4,33 +4,29 @@ import fs from "node:fs";
 export const PROJECT_ROOT = path.resolve(import.meta.dir, "../..");
 
 export function getDataDir(): string {
-  const dir = process.env.LLAMA_HOST_DATA_DIR
-    ? path.resolve(process.env.LLAMA_HOST_DATA_DIR)
-    : path.join(PROJECT_ROOT, "data");
+  const raw = process.env.TACHYON_DATA_DIR || process.env.LLAMA_HOST_DATA_DIR;
+  const dir = raw ? path.resolve(raw) : path.join(PROJECT_ROOT, "data");
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 export function getRuntimeDir(): string {
-  const dir = process.env.LLAMA_HOST_RUNTIME_DIR
-    ? path.resolve(process.env.LLAMA_HOST_RUNTIME_DIR)
-    : path.join(PROJECT_ROOT, "runtime", "llama-cpp");
+  const raw = process.env.TACHYON_RUNTIME_DIR || process.env.LLAMA_HOST_RUNTIME_DIR;
+  const dir = raw ? path.resolve(raw) : path.join(PROJECT_ROOT, "runtime", "llama-cpp");
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 export function getDefaultModelsDir(): string {
-  const dir = process.env.LLAMA_HOST_MODELS_DIR
-    ? path.resolve(process.env.LLAMA_HOST_MODELS_DIR)
-    : path.join(PROJECT_ROOT, "models");
+  const raw = process.env.TACHYON_MODELS_DIR || process.env.LLAMA_HOST_MODELS_DIR;
+  const dir = raw ? path.resolve(raw) : path.join(PROJECT_ROOT, "models");
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
 
 export function getDefaultNgramDir(): string {
-  const dir = process.env.LLAMA_HOST_NGRAM_DIR
-    ? path.resolve(process.env.LLAMA_HOST_NGRAM_DIR)
-    : path.join(getDefaultModelsDir(), "ngram");
+  const raw = process.env.TACHYON_NGRAM_DIR || process.env.LLAMA_HOST_NGRAM_DIR;
+  const dir = raw ? path.resolve(raw) : path.join(getDefaultModelsDir(), "ngram");
   fs.mkdirSync(dir, { recursive: true });
   return dir;
 }
@@ -44,14 +40,14 @@ export function getAssetsDir(): string {
 }
 
 export function getEnvHostPort(): number | null {
-  const raw = process.env.LLAMA_HOST_PORT;
+  const raw = process.env.TACHYON_PORT ?? process.env.LLAMA_HOST_PORT;
   if (!raw) return null;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 export function getEnvInternalPort(): number | null {
-  const raw = process.env.LLAMA_SERVER_PORT;
+  const raw = process.env.TACHYON_INTERNAL_PORT ?? process.env.LLAMA_SERVER_PORT;
   if (!raw) return null;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;

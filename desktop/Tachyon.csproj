@@ -5,14 +5,14 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <AssemblyName>LlamaHost</AssemblyName>
-    <RootNamespace>LlamaHost.Desktop</RootNamespace>
+    <AssemblyName>Tachyon</AssemblyName>
+    <RootNamespace>Tachyon.Desktop</RootNamespace>
     <ApplicationIcon>..\assets\icon.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RollForward>Major</RollForward>
     <Version>1.0.0</Version>
-    <Product>llama host</Product>
-    <Description>Local CUDA 13 LLM host desktop application</Description>
+    <Product>Tachyon</Product>
+    <Description>Tachyon — Local CUDA 13 LLM host desktop application</Description>
   </PropertyGroup>
 
   <ItemGroup>

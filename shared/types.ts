@@ -30,14 +30,19 @@ export interface RamTelemetry {
   usagePct: number;
 }
 
+export type CpuPowerSource = "rapl" | "windows-emi" | "unavailable";
+
 export interface PowerTelemetry {
   gpuPowerW: number | null;
   gpuPowerLimitW: number | null;
   cpuPowerW: number | null;
-  cpuPowerSource: "rapl" | "unavailable";
+  cpuPowerSource: CpuPowerSource;
   totalMeasuredPowerW: number | null;
   sessionGpuEnergyWh: number;
+  sessionCpuEnergyWh: number;
+  sessionTotalEnergyWh: number;
   tokPerWatt: number | null;
+  gpuTokPerWatt: number | null;
 }
 
 export interface LlmThroughputTelemetry {
@@ -354,6 +359,8 @@ export interface BenchmarkCandidateResult {
   ttftMs: number | null;
   peakVramMiB: number | null;
   avgGpuPowerW: number | null;
+  avgCpuPowerW?: number | null;
+  avgTotalPowerW?: number | null;
   tokPerWatt: number | null;
   mtpAcceptanceRatePct: number | null;
   mtpMeanAcceptedLen: number | null;

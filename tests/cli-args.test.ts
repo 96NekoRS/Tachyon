@@ -109,7 +109,7 @@ describe("llama-server CLI flag generator", () => {
   });
 
   test("emits --ple, -ot per_layer_token_embd=CPU, --lazy-mode on and suppresses --no-mmap/--mlock", () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-ple-cli-"));
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-ple-cli-"));
     tempDirs.push(dir);
     const ngramFile = path.join(dir, "qwen4-engram-Q8_0.gguf");
     fs.writeFileSync(ngramFile, Buffer.alloc(16));

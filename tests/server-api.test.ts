@@ -82,7 +82,7 @@ function writeMinimalQwen4Gguf(targetPath: string) {
 }
 
 beforeAll(() => {
-  tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "llama-host-api-"));
+  tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "tachyon-api-"));
   const dataDir = path.join(tempRoot, "data");
   const modelsDir = path.join(tempRoot, "models");
   fs.mkdirSync(modelsDir, { recursive: true });
@@ -300,7 +300,7 @@ afterAll(async () => {
   if (tempRoot) fs.rmSync(tempRoot, { recursive: true, force: true });
 });
 
-describe("llama-host OpenAI API & Control Plane", () => {
+describe("Tachyon OpenAI API & Control Plane", () => {
   test("lists GGUF models via /v1/models and optimizes via /api/optimize", async () => {
     const modelsRes = await fetch(`${appServer!.url}/v1/models`);
     expect(modelsRes.status).toBe(200);
@@ -631,7 +631,7 @@ describe("llama-host OpenAI API & Control Plane", () => {
       reasoningFormat: "auto",
       extraArgs: [],
     };
-    const db = new Database(path.join(tempRoot, "data", "llama-host.db"));
+    const db = new Database(path.join(tempRoot, "data", "tachyon.db"));
     db.query(
       "INSERT OR REPLACE INTO model_profiles (model_path, config_json, benchmark_json, updated_at) VALUES (?, ?, NULL, ?)"
     ).run(path.resolve(modelFilePath), JSON.stringify(legacyConfig), Date.now());
@@ -859,7 +859,7 @@ describe("llama-host OpenAI API & Control Plane", () => {
       }),
     });
     expect(r1.status).toBe(200);
-    expect(r1.headers.get("X-Llama-Host-Cached-Tokens")).toBe("180");
+    expect(r1.headers.get("X-Tachyon-Cached-Tokens")).toBe("180");
     expect(lastUpstreamChatBody?.cache_prompt).toBe(true);
 
     const r2 = await fetch(`${appServer!.url}/v1/chat/completions`, {
@@ -918,7 +918,7 @@ describe("llama-host OpenAI API & Control Plane", () => {
       }),
     });
     expect(resProactive.status).toBe(200);
-    expect(resProactive.headers.get("X-Llama-Host-Context-Compressed")).toBe("true");
+    expect(resProactive.headers.get("X-Tachyon-Context-Compressed")).toBe("true");
     expect((lastUpstreamChatBody?.messages as unknown[]).length).toBeLessThan(longMessages.length);
 
     // Reactive overflow recovery when upstream returns HTTP 400 exceed_context_size_error
@@ -944,7 +944,7 @@ describe("llama-host OpenAI API & Control Plane", () => {
       choices: Array<{ message: { content: string } }>;
     };
     expect(overflowJson.choices[0].message.content).toBe("Recovered cleanly!");
-    expect(resOverflow.headers.get("X-Llama-Host-Context-Compressed")).toBe("true");
+    expect(resOverflow.headers.get("X-Tachyon-Context-Compressed")).toBe("true");
 
     const hist = (await (await fetch(`${appServer!.url}/api/telemetry/history`)).json()) as TelemetryHistoryResponse;
     expect(hist.totals.contextCompressions).toBeGreaterThanOrEqual(2);

@@ -29,10 +29,10 @@ export function Sidebar({
   return (
     <aside className="flex w-64 shrink-0 flex-col border-r border-slate-800/80 bg-[#0b0f17] px-3 py-4">
       <div className="mb-6 flex items-center gap-3 px-2">
-        <img src="/favicon.svg" alt="llama host" className="h-9 w-9 rounded-lg shadow-sm" />
+        <img src="/favicon.svg" alt="Tachyon" className="h-9 w-9 rounded-lg shadow-sm" />
         <div>
           <div className="flex items-center gap-2">
-            <span className="text-base font-semibold tracking-tight text-white">llama host</span>
+            <span className="text-base font-semibold tracking-tight text-white">Tachyon</span>
             <span className="rounded bg-pink-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-pink-400 ring-1 ring-pink-500/30">
               CUDA 13
             </span>

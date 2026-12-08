@@ -44,6 +44,23 @@ export function MonitorView({
   const vramPct =
     gpu && gpu.memoryTotalMiB > 0 ? (gpu.memoryUsedMiB / gpu.memoryTotalMiB) * 100 : 0;
 
+  const hasCpuPower = useMemo(
+    () =>
+      (power?.cpuPowerW !== null && power?.cpuPowerW !== undefined) ||
+      sliced.some((s) => s.power.cpuPowerW !== null),
+    [power, sliced]
+  );
+
+  const sparklinePowerValues = useMemo(
+    () => sliced.map((s) => s.power.totalMeasuredPowerW ?? s.power.gpuPowerW ?? 0),
+    [sliced]
+  );
+
+  const sparklinePowerMax = useMemo(() => {
+    const baseCap = (power?.gpuPowerLimitW ?? 250) + (hasCpuPower ? 180 : 0);
+    return Math.max(baseCap, ...sparklinePowerValues, 10);
+  }, [power, hasCpuPower, sparklinePowerValues]);
+
   const mtpPosEntries = useMemo(() => {
     if (!mtp) return [];
     return Object.entries(mtp.acceptedPerPosition)
@@ -214,8 +231,13 @@ export function MonitorView({
               style={{ width: `${Math.min(100, ram?.usagePct ?? 0)}%` }}
             />
           </div>
-          <div className="mt-2 truncate text-[11px] text-slate-400">
-            {cpu?.model ?? "Detecting CPU..."}
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span className="truncate">{cpu?.model ?? "Detecting CPU..."}</span>
+            {power?.cpuPowerW !== null && power?.cpuPowerW !== undefined && (
+              <span className="shrink-0 font-mono text-violet-300 tabular-nums">
+                {power.cpuPowerW.toFixed(1)} W
+              </span>
+            )}
           </div>
         </div>
 
@@ -224,23 +246,40 @@ export function MonitorView({
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-1.5 text-xs font-medium text-slate-400">
               <Flame className="h-3.5 w-3.5 text-amber-400" />
-              Power Consumption
+              {hasCpuPower ? "System Power (GPU + CPU)" : "Power Consumption"}
             </span>
-            <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-              {power ? power.sessionGpuEnergyWh.toFixed(2) : "0.00"} Wh
+            <span
+              className="font-mono text-[11px] text-slate-400 tabular-nums"
+              title={
+                power
+                  ? `Session energy — GPU: ${power.sessionGpuEnergyWh.toFixed(2)} Wh · CPU: ${(
+                      power.sessionCpuEnergyWh ?? 0
+                    ).toFixed(2)} Wh`
+                  : undefined
+              }
+            >
+              {power
+                ? (power.sessionTotalEnergyWh ?? power.sessionGpuEnergyWh).toFixed(2)
+                : "0.00"}{" "}
+              Wh
             </span>
           </div>
           <div className="mt-2 flex items-baseline gap-2 tabular-nums">
             <span className="font-mono text-2xl font-bold text-white">
-              {power?.gpuPowerW !== null && power?.gpuPowerW !== undefined
-                ? power.gpuPowerW.toFixed(1)
-                : "—"}
+              {(() => {
+                const totalW = power?.totalMeasuredPowerW ?? power?.gpuPowerW;
+                return totalW !== null && totalW !== undefined ? totalW.toFixed(1) : "—";
+              })()}
             </span>
-            <span className="text-xs text-slate-400">
-              W{" "}
-              {power?.gpuPowerLimitW ? `/ ${power.gpuPowerLimitW.toFixed(0)} W cap` : ""}
-            </span>
-            <span className="ml-auto font-mono text-xs text-amber-300">
+            <span className="text-xs text-slate-400">W total</span>
+            <span
+              className="ml-auto font-mono text-xs text-amber-300"
+              title={
+                power?.gpuTokPerWatt !== null && power?.gpuTokPerWatt !== undefined
+                  ? `Total (GPU+CPU): ${power.tokPerWatt?.toFixed(2) ?? "—"} tok/W · GPU-only: ${power.gpuTokPerWatt.toFixed(2)} tok/W`
+                  : "Efficiency measured across total GPU + CPU power"
+              }
+            >
               {power?.tokPerWatt !== null && power?.tokPerWatt !== undefined
                 ? `${power.tokPerWatt.toFixed(2)} tok/W`
                 : "Idle"}
@@ -248,10 +287,29 @@ export function MonitorView({
           </div>
           <div className="mt-2">
             <Sparkline
-              values={sliced.map((s) => s.power.gpuPowerW ?? 0)}
+              values={sparklinePowerValues}
               color="#f59e0b"
-              max={power?.gpuPowerLimitW ?? 350}
+              max={sparklinePowerMax}
             />
+          </div>
+          <div className="mt-2 flex items-center justify-between border-t border-slate-800/80 pt-2 text-[11px] text-slate-400 tabular-nums">
+            <span>
+              GPU:{" "}
+              <span className="font-mono text-amber-300">
+                {power?.gpuPowerW !== null && power?.gpuPowerW !== undefined
+                  ? `${power.gpuPowerW.toFixed(1)} W`
+                  : "—"}
+              </span>
+              {power?.gpuPowerLimitW ? ` / ${power.gpuPowerLimitW.toFixed(0)}W` : ""}
+            </span>
+            <span>
+              CPU:{" "}
+              <span className="font-mono text-violet-300">
+                {power?.cpuPowerW !== null && power?.cpuPowerW !== undefined
+                  ? `${power.cpuPowerW.toFixed(1)} W`
+                  : "N/A"}
+              </span>
+            </span>
           </div>
         </div>
 
@@ -412,8 +470,8 @@ export function MonitorView({
         />
 
         <TimeSeriesChart
-          title="Throughput & GPU Power"
-          subtitle="Decode speed (tok/s) alongside real-time GPU board draw (W)"
+          title="Throughput & System Power"
+          subtitle="Decode speed (tok/s) alongside real-time GPU, CPU, and total power draw (W)"
           timestamps={timestamps}
           series={[
             {
@@ -430,13 +488,39 @@ export function MonitorView({
               unit: " tok/s",
               values: sliced.map((s) => s.llm.promptTokPerSec),
             },
-            {
-              key: "power",
-              label: "GPU Power (W)",
-              color: "#f59e0b",
-              unit: " W",
-              values: sliced.map((s) => s.power.gpuPowerW ?? 0),
-            },
+            ...(hasCpuPower
+              ? [
+                  {
+                    key: "totalPower",
+                    label: "Total Power (W)",
+                    color: "#f97316",
+                    unit: " W",
+                    values: sliced.map((s) => s.power.totalMeasuredPowerW ?? s.power.gpuPowerW ?? 0),
+                  },
+                  {
+                    key: "gpuPower",
+                    label: "GPU Power (W)",
+                    color: "#f59e0b",
+                    unit: " W",
+                    values: sliced.map((s) => s.power.gpuPowerW ?? 0),
+                  },
+                  {
+                    key: "cpuPower",
+                    label: "CPU Power (W)",
+                    color: "#a78bfa",
+                    unit: " W",
+                    values: sliced.map((s) => s.power.cpuPowerW ?? 0),
+                  },
+                ]
+              : [
+                  {
+                    key: "power",
+                    label: "GPU Power (W)",
+                    color: "#f59e0b",
+                    unit: " W",
+                    values: sliced.map((s) => s.power.gpuPowerW ?? 0),
+                  },
+                ]),
           ]}
         />
       </div>
@@ -449,9 +533,13 @@ export function MonitorView({
               <Cpu className="h-4 w-4 text-violet-400" />
               Per-Thread CPU Utilization ({cpu?.logicalCores ?? 0} logical threads)
             </h3>
-            <span className="text-xs text-slate-400">
-              {power?.cpuPowerSource === "rapl" && power.cpuPowerW !== null
-                ? `CPU Package: ${power.cpuPowerW.toFixed(1)} W (RAPL)`
+            <span className="font-mono text-xs text-slate-400 tabular-nums">
+              {power?.cpuPowerW !== null &&
+              power?.cpuPowerW !== undefined &&
+              power.cpuPowerSource !== "unavailable"
+                ? `CPU Package: ${power.cpuPowerW.toFixed(1)} W (${
+                    power.cpuPowerSource === "windows-emi" ? "RAPL/EMI" : "RAPL"
+                  }) · ${(power.sessionCpuEnergyWh ?? 0).toFixed(2)} Wh`
                 : "CPU Package Power: OS sensor unexposed"}
             </span>
           </div>
@@ -484,6 +572,18 @@ export function MonitorView({
               <span className="font-mono text-slate-200">
                 {gpu?.fanSpeedPct !== null && gpu?.fanSpeedPct !== undefined
                   ? `${gpu.fanSpeedPct}%`
+                  : "—"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Session Energy</span>
+              <span className="font-mono text-slate-200 tabular-nums">
+                {power
+                  ? hasCpuPower
+                    ? `GPU ${power.sessionGpuEnergyWh.toFixed(2)} Wh · CPU ${(
+                        power.sessionCpuEnergyWh ?? 0
+                      ).toFixed(2)} Wh`
+                    : `GPU ${power.sessionGpuEnergyWh.toFixed(2)} Wh`
                   : "—"}
               </span>
             </div>

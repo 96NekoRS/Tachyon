@@ -1,4 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#db2777"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="26" font-weight="600" fill="#ffffff">LH</text>
+  <defs>
+    <linearGradient id="tachyon-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ec4899"/>
+      <stop offset="100%" stop-color="#be185d"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#tachyon-bg)"/>
+  <polygon points="17.0,16.5 52.0,16.5 50.8,24.0 15.8,24.0" fill="#ffffff"/>
+  <polygon points="29.3,24.0 37.3,24.0 33.4,48.5 25.4,48.5" fill="#ffffff"/>
 </svg>
