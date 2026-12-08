@@ -6,6 +6,7 @@ import type {
   BenchmarkCandidateResult,
   HostLaunchConfig,
   RequestLogEntry,
+  ThinkingOutputMode,
   TokenTotals,
 } from "../../../shared/types.ts";
 import {
@@ -19,6 +20,22 @@ import {
 let db: Database | null = null;
 let currentDbPath: string | null = null;
 
+const VALID_THINKING_OUTPUT_MODES = new Set<ThinkingOutputMode>([
+  "both",
+  "reasoning_content",
+  "reasoning",
+  "inline_tags",
+]);
+
+function normalizeThinkingOutputMode(
+  val: unknown,
+  fallback: ThinkingOutputMode = "both"
+): ThinkingOutputMode {
+  return typeof val === "string" && VALID_THINKING_OUTPUT_MODES.has(val as ThinkingOutputMode)
+    ? (val as ThinkingOutputMode)
+    : fallback;
+}
+
 function defaultSettings(): AppSettings {
   return {
     modelDirs: [getDefaultModelsDir()],
@@ -30,6 +47,7 @@ function defaultSettings(): AppSettings {
     lastModelPath: null,
     autoOptimizeVramMode: "free",
     autoOptimizeHeadroomMiB: 1024,
+    thinkingOutputMode: "both",
   };
 }
 
@@ -133,6 +151,10 @@ export function getSettings(): AppSettings {
         ngramDirs: Array.isArray(parsed.ngramDirs)
           ? parsed.ngramDirs
           : defaults.ngramDirs,
+        thinkingOutputMode: normalizeThinkingOutputMode(
+          parsed.thinkingOutputMode,
+          defaults.thinkingOutputMode
+        ),
       };
     } catch {
       merged = defaults;
@@ -165,6 +187,10 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
       patch.ngramDirs !== undefined
         ? patch.ngramDirs.map((d) => path.resolve(d)).filter(Boolean)
         : current.ngramDirs,
+    thinkingOutputMode:
+      patch.thinkingOutputMode !== undefined
+        ? normalizeThinkingOutputMode(patch.thinkingOutputMode, current.thinkingOutputMode)
+        : current.thinkingOutputMode,
   };
   if (next.modelDirs.length === 0) {
     next.modelDirs = [getDefaultModelsDir()];
@@ -375,6 +401,17 @@ export function getModelProfile(modelPath: string): {
     return {
       config: {
         ...parsedConfig,
+        reasoningMode:
+          parsedConfig.reasoningMode ??
+          (parsedConfig.reasoningFormat === "none" ? "auto" : "on"),
+        reasoningFormat: parsedConfig.reasoningFormat ?? "auto",
+        reasoningEffort: parsedConfig.reasoningEffort ?? "default",
+        reasoningBudget:
+          typeof parsedConfig.reasoningBudget === "number" &&
+          Number.isFinite(parsedConfig.reasoningBudget)
+            ? parsedConfig.reasoningBudget
+            : -1,
+        reasoningPreserve: parsedConfig.reasoningPreserve ?? true,
         pleNgramPath: parsedConfig.pleNgramPath ?? null,
         pleOffloadToCpu: parsedConfig.pleOffloadToCpu ?? false,
         lazyMode: parsedConfig.lazyMode ?? "auto",

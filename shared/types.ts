@@ -229,7 +229,21 @@ export type KvCacheType = "f16" | "bf16" | "q8_0" | "q4_0";
 export type FlashAttnMode = "on" | "off" | "auto";
 export type MoeOffloadMode = "none" | "all" | "partial";
 export type MtpSamplingMode = "probabilistic" | "greedy";
-export type ReasoningFormatMode = "auto" | "deepseek" | "none";
+export type ReasoningMode = "auto" | "on" | "off";
+export type ReasoningFormatMode = "auto" | "deepseek" | "deepseek-legacy" | "none";
+export type ReasoningEffortLevel =
+  | "default"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+export type ThinkingOutputMode =
+  | "both"
+  | "reasoning_content"
+  | "reasoning"
+  | "inline_tags";
 
 export interface HostLaunchConfig {
   modelPath: string;
@@ -260,7 +274,11 @@ export interface HostLaunchConfig {
   mtpSidecarPath: string | null;
   mtpDraftGpuLayers: "all" | "auto" | number;
   jinja: boolean;
+  reasoningMode: ReasoningMode;
   reasoningFormat: ReasoningFormatMode;
+  reasoningEffort: ReasoningEffortLevel;
+  reasoningBudget: number;
+  reasoningPreserve: boolean;
   pleNgramPath: string | null;
   pleOffloadToCpu: boolean;
   lazyMode: LazyMode;
@@ -346,6 +364,12 @@ export interface HostProcessState {
   commandLine: string[];
   error: string | null;
   exitCode: number | null;
+  chatTemplateCaps?: {
+    supportsReasoningEffort?: boolean;
+    supportsPreserveReasoning?: boolean;
+    reasoningEffortLevels?: string[];
+    reasoningEffortRejected?: string[];
+  } | null;
 }
 
 export interface ServerLogEntry {
@@ -365,6 +389,7 @@ export interface AppSettings {
   lastModelPath: string | null;
   autoOptimizeVramMode: VramBudgetMode;
   autoOptimizeHeadroomMiB: number;
+  thinkingOutputMode: ThinkingOutputMode;
 }
 
 export interface HostStatusResponse {

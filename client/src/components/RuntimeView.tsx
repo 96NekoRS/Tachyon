@@ -15,6 +15,7 @@ import type {
   CudaEnvironmentInfo,
   DownloadProgress,
   RuntimeStatus,
+  ThinkingOutputMode,
 } from "@shared/types.ts";
 import { api, formatBytes } from "../lib/api.ts";
 
@@ -37,6 +38,9 @@ export function RuntimeView({
 
   const [customPath, setCustomPath] = useState(settings?.customLlamaServerPath ?? "");
   const [apiKey, setApiKey] = useState(settings?.apiKey ?? "");
+  const [thinkingOutputMode, setThinkingOutputMode] = useState<ThinkingOutputMode>(
+    settings?.thinkingOutputMode ?? "both"
+  );
   const [newDir, setNewDir] = useState("");
   const [newNgramDir, setNewNgramDir] = useState("");
   const [saving, setSaving] = useState(false);
@@ -54,6 +58,7 @@ export function RuntimeView({
     if (settings) {
       setCustomPath(settings.customLlamaServerPath ?? "");
       setApiKey(settings.apiKey ?? "");
+      setThinkingOutputMode(settings.thinkingOutputMode ?? "both");
     }
   }, [settings]);
 
@@ -450,6 +455,33 @@ export function RuntimeView({
               />
             </div>
 
+            <div>
+              <label className="mb-1 block text-slate-400">
+                Thinking Token Output Format (/v1/chat/completions)
+              </label>
+              <select
+                value={thinkingOutputMode}
+                onChange={(e) => setThinkingOutputMode(e.target.value as ThinkingOutputMode)}
+                className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-3 py-2 font-mono text-slate-100"
+              >
+                <option value="both">
+                  both — Emit both delta.reasoning_content &amp; delta.reasoning (Recommended)
+                </option>
+                <option value="reasoning_content">
+                  reasoning_content — Standard DeepSeek / llama.cpp field only
+                </option>
+                <option value="reasoning">
+                  reasoning — OpenRouter / AI SDK delta.reasoning field only
+                </option>
+                <option value="inline_tags">
+                  inline_tags — Embed &lt;think&gt;...&lt;/think&gt; directly inside content
+                </option>
+              </select>
+              <p className="mt-1 text-[11px] text-slate-500">
+                Takes effect immediately on the OpenAI gateway for harnesses like OpenCode, Cline, Roo Code, and Vercel AI SDK.
+              </p>
+            </div>
+
             <div className="flex items-center justify-between pt-1">
               <span className="text-emerald-400">{feedback ?? ""}</span>
               <button
@@ -459,6 +491,7 @@ export function RuntimeView({
                   handleSaveSettings({
                     apiKey,
                     customLlamaServerPath: customPath.trim() || null,
+                    thinkingOutputMode,
                   })
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-4 py-2 text-xs font-semibold text-white hover:bg-pink-500 disabled:opacity-50"

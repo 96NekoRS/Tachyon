@@ -42,7 +42,11 @@ function baseConfig(overrides: Partial<HostLaunchConfig> = {}): HostLaunchConfig
     mtpSidecarPath: null,
     mtpDraftGpuLayers: "all",
     jinja: true,
+    reasoningMode: "on",
     reasoningFormat: "auto",
+    reasoningEffort: "default",
+    reasoningBudget: -1,
+    reasoningPreserve: true,
     pleNgramPath: null,
     pleOffloadToCpu: false,
     lazyMode: "auto",
@@ -65,7 +69,11 @@ describe("llama-server CLI flag generator", () => {
     expect(joined).toContain("--n-cpu-moe 12");
     expect(args).toContain("--metrics");
     expect(args).toContain("--slots");
+    expect(joined).toContain("--reasoning on");
     expect(joined).toContain("--reasoning-format auto");
+    expect(args).not.toContain("--reasoning-effort");
+    expect(args).not.toContain("--reasoning-budget");
+    expect(args).not.toContain("--no-reasoning-preserve");
 
     // Must never emit embedded sidecar path when mtpSidecarPath is null
     expect(args).not.toContain("--spec-draft-model");
@@ -125,6 +133,32 @@ describe("llama-server CLI flag generator", () => {
       })
     );
     expect(argsDir[argsDir.indexOf("--ple") + 1]).toBe(ngramFile);
+  });
+
+  test("emits explicit reasoning mode, format, effort, budget, and no-reasoning-preserve flags", () => {
+    const args = buildLlamaServerArgs(
+      baseConfig({
+        reasoningMode: "on",
+        reasoningFormat: "deepseek-legacy",
+        reasoningEffort: "high",
+        reasoningBudget: 4096,
+        reasoningPreserve: false,
+      })
+    );
+    expect(args[args.indexOf("--reasoning") + 1]).toBe("on");
+    expect(args[args.indexOf("--reasoning-format") + 1]).toBe("deepseek-legacy");
+    expect(args[args.indexOf("--reasoning-effort") + 1]).toBe("high");
+    expect(args[args.indexOf("--reasoning-budget") + 1]).toBe("4096");
+    expect(args).toContain("--no-reasoning-preserve");
+
+    const argsNone = buildLlamaServerArgs(
+      baseConfig({
+        reasoningMode: "off",
+        reasoningFormat: "none",
+      })
+    );
+    expect(argsNone[argsNone.indexOf("--reasoning") + 1]).toBe("off");
+    expect(argsNone[argsNone.indexOf("--reasoning-format") + 1]).toBe("none");
   });
 
   test("auto-falls back to modelInfo.pleNgramPaths[0] when usesPleNgram && !pleEmbedded even if config.pleNgramPath is null", () => {

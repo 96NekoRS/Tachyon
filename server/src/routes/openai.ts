@@ -2,6 +2,7 @@ import type {
   AppSettings,
   GgufModelInfo,
   HostProcessState,
+  ThinkingOutputMode,
 } from "../../../shared/types.ts";
 import { recordRequestUsage } from "../db/database.ts";
 import type { TelemetryCollector } from "../telemetry/collector.ts";
@@ -20,7 +21,22 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key",
 };
 
-function jsonError(status: number, message: string, type = "invalid_request_error", code: string | null = null): Response {
+const REASONING_NAME_RE = /deepseek|qwen3|qwen4|qwq|r1|think|reason|gemma-?4|gpt-oss/i;
+
+function isReasoningCapableModel(nameOrId: string, isQwen4?: boolean): boolean {
+  return Boolean(isQwen4) || REASONING_NAME_RE.test(nameOrId);
+}
+
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function jsonError(
+  status: number,
+  message: string,
+  type = "invalid_request_error",
+  code: string | null = null
+): Response {
   return new Response(
     JSON.stringify({
       error: { message, type, param: null, code },
@@ -70,26 +86,340 @@ function getEffectiveModelId(
 function toOpenAiModelObject(
   m: GgufModelInfo,
   activeId: string | null,
-  activeModelPath: string | null
+  activeModelPath: string | null,
+  thinkingOutputMode: ThinkingOutputMode
 ) {
-  const effectiveId = getEffectiveModelId(m, activeId, activeModelPath);
+  const effectiveId = getEffectiveModelId(m, activeId, activePathOrNull(activeModelPath));
   const isActive = Boolean(
     activeId && (effectiveId === activeId || (activeModelPath && m.path === activeModelPath))
   );
+  const reasoningSupported = isReasoningCapableModel(m.name, m.isQwen4);
   return {
     id: effectiveId,
     object: "model",
     created: Math.floor(m.modifiedAt / 1000),
     owned_by: "llama-host",
+    capabilities: {
+      reasoning: reasoningSupported,
+      tool_calling: true,
+    },
     meta: {
       architecture: m.architecture,
       quantization: m.quantType,
       context_length: m.contextLength,
       is_qwen4: m.isQwen4,
+      reasoning_supported: reasoningSupported,
+      thinking_output_mode: thinkingOutputMode,
       mtp_supported: m.mtpEmbedded || m.sidecarMtpPaths.length > 0,
       is_moe: m.isMoe,
       file_size_bytes: m.fileSizeBytes,
       active: isActive,
+    },
+  };
+}
+
+function activePathOrNull(p: string | null): string | null {
+  return p || null;
+}
+
+/**
+ * Normalizes OpenAI / OpenRouter / Anthropic / Vercel AI SDK thinking request fields
+ * into parameters that llama-server understands without failing strict Jinja template checks.
+ */
+export function normalizeChatCompletionRequest(
+  parsedBody: Record<string, unknown>,
+  hostState: HostProcessState,
+  isStream: boolean
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...parsedBody };
+
+  // Mirror multi-turn assistant message.reasoning -> message.reasoning_content for llama-server templates
+  if (Array.isArray(next.messages)) {
+    next.messages = next.messages.map((item) => {
+      if (!isPlainObject(item)) return item;
+      if (
+        typeof item.reasoning === "string" &&
+        item.reasoning.length > 0 &&
+        item.reasoning_content === undefined
+      ) {
+        return { ...item, reasoning_content: item.reasoning };
+      }
+      return item;
+    });
+  }
+
+  let kwargs: Record<string, unknown> | null = isPlainObject(next.chat_template_kwargs)
+    ? { ...next.chat_template_kwargs }
+    : null;
+
+  const setEnableThinking = (val: boolean) => {
+    if (!kwargs) kwargs = {};
+    if (kwargs.enable_thinking === undefined) {
+      kwargs.enable_thinking = val;
+      next.chat_template_kwargs = kwargs;
+    }
+  };
+
+  // OpenRouter / OpenAI Responses-style `reasoning: { effort, max_tokens, enabled }`
+  if (isPlainObject(next.reasoning)) {
+    const r = next.reasoning;
+    if (typeof r.effort === "string" && next.reasoning_effort === undefined) {
+      next.reasoning_effort = r.effort;
+    }
+    if (typeof r.max_tokens === "number" && next.reasoning_budget_tokens === undefined) {
+      next.reasoning_budget_tokens = r.max_tokens;
+    }
+    if (typeof r.enabled === "boolean") {
+      setEnableThinking(r.enabled);
+    }
+  }
+
+  // Anthropic-style `thinking: { type: "enabled" | "disabled", budget_tokens }`
+  if (isPlainObject(next.thinking)) {
+    const t = next.thinking;
+    if (t.type === "enabled") {
+      setEnableThinking(true);
+      if (typeof t.budget_tokens === "number" && next.thinking_budget_tokens === undefined) {
+        next.thinking_budget_tokens = t.budget_tokens;
+      }
+    } else if (t.type === "disabled") {
+      setEnableThinking(false);
+    }
+  }
+
+  // Top-level `enable_thinking` convenience boolean (e.g. Qwen API style)
+  if (typeof next.enable_thinking === "boolean") {
+    setEnableThinking(next.enable_thinking);
+  }
+
+  // Map unsupported OpenAI reasoning_effort levels (e.g. "medium" on Qwen4) to template-supported levels
+  if (typeof next.reasoning_effort === "string") {
+    const effort = next.reasoning_effort.trim().toLowerCase();
+    const caps = hostState.chatTemplateCaps;
+    const isQwen4 =
+      Boolean(hostState.activeModel?.isQwen4) ||
+      /qwen4/i.test(
+        `${hostState.activeConfig?.modelAlias ?? ""} ${hostState.activeModel?.id ?? ""} ${String(
+          next.model ?? ""
+        )}`
+      );
+    const supported = caps?.reasoningEffortLevels ?? (isQwen4 ? ["low", "high", "xhigh"] : []);
+    const rejected =
+      caps?.reasoningEffortRejected ?? (isQwen4 ? ["minimal", "medium", "max"] : []);
+
+    if (rejected.includes(effort) && effort !== "none" && effort !== "off") {
+      let mapped: string | undefined;
+      if (effort === "minimal") {
+        mapped = supported.includes("low") ? "low" : supported[0];
+      } else if (effort === "medium") {
+        mapped = supported.includes("high")
+          ? "high"
+          : supported.includes("low")
+          ? "low"
+          : supported[0];
+      } else if (effort === "max") {
+        mapped = supported.includes("xhigh")
+          ? "xhigh"
+          : supported.includes("high")
+          ? "high"
+          : supported[supported.length - 1];
+      } else if (supported.length > 0) {
+        mapped = supported[0];
+      }
+
+      if (mapped) {
+        next.reasoning_effort = mapped;
+      } else {
+        delete next.reasoning_effort;
+      }
+    }
+  }
+
+  if (isStream) {
+    const existingOpts = isPlainObject(next.stream_options) ? next.stream_options : {};
+    if (existingOpts.include_usage === undefined) {
+      next.stream_options = { ...existingOpts, include_usage: true };
+    }
+  }
+
+  return next;
+}
+
+function readReasoningField(obj: Record<string, unknown>): string | null {
+  if (typeof obj.reasoning_content === "string" && obj.reasoning_content.length > 0) {
+    return obj.reasoning_content;
+  }
+  if (typeof obj.reasoning === "string" && obj.reasoning.length > 0) {
+    return obj.reasoning;
+  }
+  return null;
+}
+
+/**
+ * Normalizes non-streaming `/v1/chat/completions` response messages according to the
+ * configured `thinkingOutputMode`.
+ */
+export function transformChatCompletionResponse(
+  json: Record<string, unknown>,
+  mode: ThinkingOutputMode
+): Record<string, unknown> {
+  if (!Array.isArray(json.choices)) return json;
+  for (const choice of json.choices) {
+    if (!isPlainObject(choice)) continue;
+    if (!isPlainObject(choice.message)) continue;
+    const msg = choice.message;
+    const reasoning = readReasoningField(msg);
+    if (reasoning === null) continue;
+
+    if (mode === "both") {
+      msg.reasoning_content = reasoning;
+      msg.reasoning = reasoning;
+    } else if (mode === "reasoning_content") {
+      msg.reasoning_content = reasoning;
+      delete msg.reasoning;
+    } else if (mode === "reasoning") {
+      msg.reasoning = reasoning;
+      delete msg.reasoning_content;
+    } else if (mode === "inline_tags") {
+      const content = typeof msg.content === "string" ? msg.content : "";
+      const alreadyTagged = content.trimStart().startsWith("<think>");
+      msg.content = alreadyTagged
+        ? content
+        : `<think>${reasoning}</think>${content.length > 0 ? `\n${content}` : ""}`;
+      delete msg.reasoning_content;
+      delete msg.reasoning;
+    }
+  }
+  return json;
+}
+
+/**
+ * Stateful SSE chunk transformer for `/v1/chat/completions` streaming responses.
+ */
+export function createChatStreamThinkingTransformer(mode: ThinkingOutputMode) {
+  const openedChoices = new Set<number>();
+  const closedChoices = new Set<number>();
+  let lastMeta: {
+    id?: unknown;
+    created?: unknown;
+    model?: unknown;
+    system_fingerprint?: unknown;
+  } = {};
+
+  function buildCloseChunk(index: number): Record<string, unknown> {
+    closedChoices.add(index);
+    return {
+      ...(lastMeta.id !== undefined ? { id: lastMeta.id } : { id: "chatcmpl-think-close" }),
+      object: "chat.completion.chunk",
+      created: lastMeta.created ?? Math.floor(Date.now() / 1000),
+      model: lastMeta.model ?? "local-model",
+      ...(lastMeta.system_fingerprint !== undefined
+        ? { system_fingerprint: lastMeta.system_fingerprint }
+        : {}),
+      choices: [
+        {
+          index,
+          delta: { content: "</think>\n" },
+          finish_reason: null,
+        },
+      ],
+    };
+  }
+
+  return {
+    transformChunk(obj: Record<string, unknown>): Record<string, unknown>[] {
+      if (obj.id !== undefined) lastMeta.id = obj.id;
+      if (obj.created !== undefined) lastMeta.created = obj.created;
+      if (obj.model !== undefined) lastMeta.model = obj.model;
+      if (obj.system_fingerprint !== undefined) {
+        lastMeta.system_fingerprint = obj.system_fingerprint;
+      }
+
+      if (!Array.isArray(obj.choices) || obj.choices.length === 0) {
+        return [obj];
+      }
+
+      const preChunks: Record<string, unknown>[] = [];
+
+      for (const choice of obj.choices) {
+        if (!isPlainObject(choice)) continue;
+        const idx = typeof choice.index === "number" ? choice.index : 0;
+        const delta = isPlainObject(choice.delta) ? choice.delta : null;
+        if (!delta) {
+          if (
+            mode === "inline_tags" &&
+            choice.finish_reason !== undefined &&
+            choice.finish_reason !== null &&
+            openedChoices.has(idx) &&
+            !closedChoices.has(idx)
+          ) {
+            preChunks.push(buildCloseChunk(idx));
+          }
+          continue;
+        }
+
+        const reasoning = readReasoningField(delta);
+        const existingContent = typeof delta.content === "string" ? delta.content : null;
+
+        if (mode === "both") {
+          if (reasoning !== null) {
+            delta.reasoning_content = reasoning;
+            delta.reasoning = reasoning;
+          }
+        } else if (mode === "reasoning_content") {
+          if (reasoning !== null) {
+            delta.reasoning_content = reasoning;
+          }
+          delete delta.reasoning;
+        } else if (mode === "reasoning") {
+          if (reasoning !== null) {
+            delta.reasoning = reasoning;
+          }
+          delete delta.reasoning_content;
+        } else if (mode === "inline_tags") {
+          delete delta.reasoning_content;
+          delete delta.reasoning;
+
+          if (reasoning !== null) {
+            const prefix = !openedChoices.has(idx) ? "<think>" : "";
+            openedChoices.add(idx);
+            if (existingContent !== null && existingContent.length > 0) {
+              closedChoices.add(idx);
+              delta.content = `${prefix}${reasoning}</think>\n${existingContent}`;
+            } else {
+              delta.content = `${prefix}${reasoning}`;
+            }
+          } else if (
+            existingContent !== null &&
+            existingContent.length > 0 &&
+            openedChoices.has(idx) &&
+            !closedChoices.has(idx)
+          ) {
+            closedChoices.add(idx);
+            delta.content = `</think>\n${existingContent}`;
+          } else if (
+            openedChoices.has(idx) &&
+            !closedChoices.has(idx) &&
+            (delta.tool_calls !== undefined ||
+              (choice.finish_reason !== undefined && choice.finish_reason !== null))
+          ) {
+            preChunks.push(buildCloseChunk(idx));
+          }
+        }
+      }
+
+      return preChunks.length > 0 ? [...preChunks, obj] : [obj];
+    },
+
+    flushCloseChunks(): Record<string, unknown>[] {
+      if (mode !== "inline_tags") return [];
+      const out: Record<string, unknown>[] = [];
+      for (const idx of openedChoices) {
+        if (!closedChoices.has(idx)) {
+          out.push(buildCloseChunk(idx));
+        }
+      }
+      return out;
     },
   };
 }
@@ -132,20 +462,27 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         host.state === "running" ? host.activeModel?.path ?? host.activeConfig?.modelPath ?? null : null;
       const scanned = deps.listModels();
       const data = scanned
-        .map((m) => toOpenAiModelObject(m, activeId, activePath))
+        .map((m) => toOpenAiModelObject(m, activeId, activePath, settings.thinkingOutputMode))
         .sort((a, b) => Number(b.meta.active) - Number(a.meta.active));
 
       if (activeId && !data.some((d) => d.id === activeId)) {
+        const reasoningSupported = isReasoningCapableModel(activeId, host.activeModel?.isQwen4);
         data.unshift({
           id: activeId,
           object: "model",
           created: Math.floor((host.readyAt ?? Date.now()) / 1000),
           owned_by: "llama-host",
+          capabilities: {
+            reasoning: reasoningSupported,
+            tool_calling: true,
+          },
           meta: {
             architecture: host.activeModel?.architecture ?? "unknown",
             quantization: host.activeModel?.quantType ?? "UNKNOWN",
             context_length: host.activeConfig?.ctxSize ?? 8192,
             is_qwen4: host.activeModel?.isQwen4 ?? false,
+            reasoning_supported: reasoningSupported,
+            thinking_output_mode: settings.thinkingOutputMode,
             mtp_supported: Boolean(host.activeConfig?.mtpEnabled),
             is_moe: host.activeModel?.isMoe ?? false,
             file_size_bytes: host.activeModel?.fileSizeBytes ?? 0,
@@ -176,14 +513,19 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
           m.savedConfig?.modelAlias?.trim() === id
       );
       if (found) {
-        return jsonOk(toOpenAiModelObject(found, activeId, activePath));
+        return jsonOk(toOpenAiModelObject(found, activeId, activePath, settings.thinkingOutputMode));
       }
       if (activeId && id === activeId) {
+        const reasoningSupported = isReasoningCapableModel(activeId, host.activeModel?.isQwen4);
         return jsonOk({
           id: activeId,
           object: "model",
           created: Math.floor((host.readyAt ?? Date.now()) / 1000),
           owned_by: "llama-host",
+          capabilities: {
+            reasoning: reasoningSupported,
+            tool_calling: true,
+          },
         });
       }
       return jsonError(404, `Model '${id}' not found.`, "invalid_request_error", "model_not_found");
@@ -195,7 +537,8 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       (pathname === "/v1/chat/completions" ||
         pathname === "/v1/completions" ||
         pathname === "/v1/embeddings" ||
-        pathname === "/v1/responses");
+        pathname === "/v1/responses" ||
+        pathname === "/v1/messages");
 
     if (!supportedPost) {
       return jsonError(404, `Unknown OpenAI endpoint: ${req.method} ${pathname}`);
@@ -226,16 +569,12 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         ? parsedBody.model.trim()
         : hostState.activeConfig?.modelAlias || hostState.activeModel?.id || "local-model";
 
-    // Ensure llama-server returns usage in final SSE chunk when streaming
     let forwardBody = rawBody;
-    if (
-      isStream &&
-      (pathname === "/v1/chat/completions" || pathname === "/v1/completions")
-    ) {
-      const existingOpts =
-        typeof parsedBody.stream_options === "object" && parsedBody.stream_options !== null
-          ? (parsedBody.stream_options as Record<string, unknown>)
-          : {};
+    if (pathname === "/v1/chat/completions") {
+      const normalized = normalizeChatCompletionRequest(parsedBody, hostState, isStream);
+      forwardBody = JSON.stringify(normalized);
+    } else if (isStream && pathname === "/v1/completions") {
+      const existingOpts = isPlainObject(parsedBody.stream_options) ? parsedBody.stream_options : {};
       if (existingOpts.include_usage === undefined) {
         parsedBody.stream_options = { ...existingOpts, include_usage: true };
         forwardBody = JSON.stringify(parsedBody);
@@ -266,7 +605,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
     }
 
     if (!upstreamRes.ok || !isStream || !upstreamRes.body) {
-      const text = await upstreamRes.text();
+      let text = await upstreamRes.text();
       const durationMs = performance.now() - startedAt;
 
       let promptTokens = 0;
@@ -276,6 +615,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
 
       try {
         const json = JSON.parse(text) as {
+          choices?: unknown;
           usage?: {
             prompt_tokens?: number;
             completion_tokens?: number;
@@ -284,7 +624,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
             output_tokens?: number;
           };
           timings?: { predicted_per_second?: number; predicted_n?: number; prompt_n?: number };
-        };
+        } & Record<string, unknown>;
         promptTokens = json.usage?.prompt_tokens ?? json.usage?.input_tokens ?? json.timings?.prompt_n ?? 0;
         completionTokens =
           json.usage?.completion_tokens ?? json.usage?.output_tokens ?? json.timings?.predicted_n ?? 0;
@@ -294,8 +634,13 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         } else if (completionTokens > 0 && durationMs > 0) {
           tokensPerSec = (completionTokens / durationMs) * 1000;
         }
+
+        if (upstreamRes.ok && pathname === "/v1/chat/completions") {
+          const transformed = transformChatCompletionResponse(json, settings.thinkingOutputMode);
+          text = JSON.stringify(transformed);
+        }
       } catch {
-        // non-JSON error
+        // non-JSON error or plain text response
       }
 
       if (upstreamRes.ok) {
@@ -324,9 +669,15 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       });
     }
 
-    // Streaming SSE tap with zero-buffer forwarding
+    // Streaming SSE tap (with thinking-token compatibility transformation on /v1/chat/completions)
     deps.telemetry.beginStreamingRequest();
     const decoder = new TextDecoder();
+    const encoder = new TextEncoder();
+    const isChatCmpl = pathname === "/v1/chat/completions";
+    const chatTransformer = isChatCmpl
+      ? createChatStreamThinkingTransformer(settings.thinkingOutputMode)
+      : null;
+
     let carry = "";
     let ttftMs: number | null = null;
     let streamedChunks = 0;
@@ -362,76 +713,153 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       });
     };
 
-    const inspectLine = (rawLine: string) => {
-      const line = rawLine.trim();
-      if (!line.startsWith("data:")) return;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === "[DONE]") return;
-      try {
-        const obj = JSON.parse(payload) as {
-          choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
-          usage?: {
+    const inspectParsedChunk = (obj: Record<string, unknown>) => {
+      const choices = obj.choices as
+        | Array<{
+            delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+          }>
+        | undefined;
+      const delta = choices?.[0]?.delta;
+      if (delta && (delta.content || delta.reasoning_content || delta.reasoning)) {
+        if (ttftMs === null) ttftMs = performance.now() - startedAt;
+        streamedChunks += 1;
+        deps.telemetry.recordStreamTokenTick(1);
+      } else if (
+        obj.type === "response.output_text.delta" ||
+        obj.type === "response.reasoning_text.delta" ||
+        obj.type === "response.reasoning_summary_text.delta"
+      ) {
+        if (typeof obj.delta === "string" && obj.delta.length > 0) {
+          if (ttftMs === null) ttftMs = performance.now() - startedAt;
+          streamedChunks += 1;
+          deps.telemetry.recordStreamTokenTick(1);
+        }
+      } else if (obj.type === "content_block_delta" && isPlainObject(obj.delta)) {
+        const d = obj.delta;
+        if (
+          (typeof d.thinking === "string" && d.thinking.length > 0) ||
+          (typeof d.text === "string" && d.text.length > 0)
+        ) {
+          if (ttftMs === null) ttftMs = performance.now() - startedAt;
+          streamedChunks += 1;
+          deps.telemetry.recordStreamTokenTick(1);
+        }
+      }
+
+      const responseObj = isPlainObject(obj.response) ? obj.response : undefined;
+      const messageObj = isPlainObject(obj.message) ? obj.message : undefined;
+      const usage = (obj.usage ?? responseObj?.usage ?? messageObj?.usage) as
+        | {
             prompt_tokens?: number;
             completion_tokens?: number;
             total_tokens?: number;
             input_tokens?: number;
             output_tokens?: number;
-          };
-          response?: {
-            usage?: { input_tokens?: number; output_tokens?: number; total_tokens?: number };
-          };
-          timings?: { predicted_per_second?: number; predicted_n?: number; prompt_n?: number };
-        };
+          }
+        | undefined;
+      if (usage) {
+        if (usage.prompt_tokens !== undefined) promptTokens = usage.prompt_tokens;
+        if (usage.input_tokens !== undefined) promptTokens = usage.input_tokens;
+        if (usage.completion_tokens !== undefined) completionTokens = usage.completion_tokens;
+        if (usage.output_tokens !== undefined) completionTokens = usage.output_tokens;
+        if (usage.total_tokens !== undefined) totalTokens = usage.total_tokens;
+      }
 
-        const delta = obj.choices?.[0]?.delta;
-        if (delta && (delta.content || delta.reasoning_content)) {
-          if (ttftMs === null) ttftMs = performance.now() - startedAt;
-          streamedChunks += 1;
-          deps.telemetry.recordStreamTokenTick(1);
+      const timings = obj.timings as
+        | { predicted_per_second?: number; predicted_n?: number; prompt_n?: number }
+        | undefined;
+      if (timings) {
+        if (timings.prompt_n !== undefined && promptTokens === 0) {
+          promptTokens = timings.prompt_n;
         }
-        const usage:
-          | {
-              prompt_tokens?: number;
-              completion_tokens?: number;
-              total_tokens?: number;
-              input_tokens?: number;
-              output_tokens?: number;
-            }
-          | undefined = obj.usage ?? obj.response?.usage;
-        if (usage) {
-          if (usage.prompt_tokens !== undefined) promptTokens = usage.prompt_tokens;
-          if (usage.input_tokens !== undefined) promptTokens = usage.input_tokens;
-          if (usage.completion_tokens !== undefined) completionTokens = usage.completion_tokens;
-          if (usage.output_tokens !== undefined) completionTokens = usage.output_tokens;
-          if (usage.total_tokens !== undefined) totalTokens = usage.total_tokens;
+        if (timings.predicted_n !== undefined && completionTokens === 0) {
+          completionTokens = timings.predicted_n;
         }
-        if (obj.timings) {
-          if (obj.timings.prompt_n !== undefined && promptTokens === 0) {
-            promptTokens = obj.timings.prompt_n;
+        if (timings.predicted_per_second !== undefined) {
+          serverTokPerSec = timings.predicted_per_second;
+        }
+      }
+    };
+
+    const handleSseLine = (
+      line: string,
+      eol: string,
+      controller: TransformStreamDefaultController<Uint8Array> | null
+    ) => {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) {
+        if (chatTransformer && controller) {
+          controller.enqueue(encoder.encode(line + eol));
+        }
+        return;
+      }
+
+      const payload = trimmed.slice(5).trim();
+      if (payload === "[DONE]") {
+        if (chatTransformer && controller) {
+          for (const closeChunk of chatTransformer.flushCloseChunks()) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(closeChunk)}${eol}${eol}`));
           }
-          if (obj.timings.predicted_n !== undefined && completionTokens === 0) {
-            completionTokens = obj.timings.predicted_n;
-          }
-          if (obj.timings.predicted_per_second !== undefined) {
-            serverTokPerSec = obj.timings.predicted_per_second;
+          controller.enqueue(encoder.encode(`data: [DONE]${eol}`));
+        }
+        return;
+      }
+
+      if (!payload) {
+        if (chatTransformer && controller) {
+          controller.enqueue(encoder.encode(line + eol));
+        }
+        return;
+      }
+
+      try {
+        const obj = JSON.parse(payload) as Record<string, unknown>;
+        inspectParsedChunk(obj);
+        if (chatTransformer && controller) {
+          const transformed = chatTransformer.transformChunk(obj);
+          for (let i = 0; i < transformed.length; i++) {
+            const suffix = i < transformed.length - 1 ? `${eol}${eol}` : eol;
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(transformed[i])}${suffix}`));
           }
         }
       } catch {
         // partial or non-JSON SSE event
+        if (chatTransformer && controller) {
+          controller.enqueue(encoder.encode(line + eol));
+        }
       }
     };
 
     const tap = new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
-        // Forward immediately with zero delay
-        controller.enqueue(chunk);
+        if (!chatTransformer) {
+          // Zero-buffer byte pass-through for non-/v1/chat/completions streams
+          controller.enqueue(chunk);
+        }
         carry += decoder.decode(chunk, { stream: true });
-        const lines = carry.split(/\r?\n/);
-        carry = lines.pop() ?? "";
-        for (const l of lines) inspectLine(l);
+        let nlIdx: number;
+        while ((nlIdx = carry.indexOf("\n")) !== -1) {
+          const rawLine = carry.slice(0, nlIdx);
+          carry = carry.slice(nlIdx + 1);
+          const hasCr = rawLine.endsWith("\r");
+          const line = hasCr ? rawLine.slice(0, -1) : rawLine;
+          const eol = hasCr ? "\r\n" : "\n";
+          handleSseLine(line, eol, chatTransformer ? controller : null);
+        }
       },
-      flush() {
-        if (carry) inspectLine(carry);
+      flush(controller) {
+        carry += decoder.decode();
+        if (carry.length > 0) {
+          const hasCr = carry.endsWith("\r");
+          const line = hasCr ? carry.slice(0, -1) : carry;
+          const eol = hasCr ? "\r\n" : "\n";
+          handleSseLine(line, eol, chatTransformer ? controller : null);
+        }
+        if (chatTransformer) {
+          for (const closeChunk of chatTransformer.flushCloseChunks()) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(closeChunk)}\n\n`));
+          }
+        }
         finalize(upstreamRes.status);
       },
     });

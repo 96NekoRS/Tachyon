@@ -384,6 +384,10 @@ export function computeOptimalSettings(
       ? Math.max(2, Math.floor(hardware.physicalCores / 2))
       : Math.max(4, Math.min(hardware.physicalCores, 12));
 
+  const isReasoningModel =
+    model.isQwen4 ||
+    /deepseek|qwen3|qwen4|qwq|r1|think|reason|gemma-?4|gpt-oss/i.test(model.name);
+
   const config: HostLaunchConfig = {
     modelPath: model.path,
     modelAlias: model.id,
@@ -413,7 +417,11 @@ export function computeOptimalSettings(
     mtpSidecarPath: chosen.mtpEnabled ? sidecarPath : null,
     mtpDraftGpuLayers: "all",
     jinja: true,
-    reasoningFormat: model.isQwen4 || /deepseek|qwen3|qwq|r1/i.test(model.name) ? "auto" : "none",
+    reasoningMode: isReasoningModel ? "on" : "auto",
+    reasoningFormat: isReasoningModel ? "auto" : "none",
+    reasoningEffort: "default",
+    reasoningBudget: -1,
+    reasoningPreserve: true,
     pleNgramPath: selectedPlePath,
     pleOffloadToCpu,
     lazyMode,

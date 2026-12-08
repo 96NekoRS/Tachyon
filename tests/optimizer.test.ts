@@ -153,6 +153,11 @@ describe("Analytical auto-optimizer", () => {
     expect(res.vram.fitsInVram).toBe(true);
     expect(res.gpuOffloadPct).toBe(100);
     expect(res.config.ctxSize).toBeGreaterThanOrEqual(8192);
+    expect(res.config.reasoningMode).toBe("on");
+    expect(res.config.reasoningFormat).toBe("auto");
+    expect(res.config.reasoningEffort).toBe("default");
+    expect(res.config.reasoningBudget).toBe(-1);
+    expect(res.config.reasoningPreserve).toBe(true);
   });
 
   test("engages partial MoE expert CPU offloading for 22GB Qwen4 MoE on 16GB GPU", () => {

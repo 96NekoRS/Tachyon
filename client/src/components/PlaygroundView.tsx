@@ -61,8 +61,8 @@ export function PlaygroundView({
         2
       ),
       curl: `curl ${baseUrl}/chat/completions \\\n  -H "Content-Type: application/json"${authHeader} \\\n  -d '{\n    "model": "${activeModelId}",\n    "messages": [{"role": "user", "content": "Hello!"}],\n    "stream": true\n  }'`,
-      python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${baseUrl}", api_key="${apiKeyPy}")\nresp = client.chat.completions.create(\n    model="${activeModelId}",\n    messages=[{"role": "user", "content": "Explain MTP decoding."}],\n    stream=True,\n)\nfor chunk in resp:\n    print(chunk.choices[0].delta.content or "", end="", flush=True)`,
-      ts: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${baseUrl}", apiKey: "${apiKeyPy}" });\nconst stream = await client.chat.completions.create({\n  model: "${activeModelId}",\n  messages: [{ role: "user", content: "Hello from TypeScript!" }],\n  stream: true,\n});\nfor await (const chunk of stream) {\n  process.stdout.write(chunk.choices[0]?.delta?.content ?? "");\n}`,
+      python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${baseUrl}", api_key="${apiKeyPy}")\nresp = client.chat.completions.create(\n    model="${activeModelId}",\n    messages=[{"role": "user", "content": "Explain MTP decoding."}],\n    stream=True,\n)\nfor chunk in resp:\n    delta = chunk.choices[0].delta if chunk.choices else None\n    if not delta:\n        continue\n    thought = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)\n    if thought:\n        print(thought, end="", flush=True)\n    if delta.content:\n        print(delta.content, end="", flush=True)`,
+      ts: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${baseUrl}", apiKey: "${apiKeyPy}" });\nconst stream = await client.chat.completions.create({\n  model: "${activeModelId}",\n  messages: [{ role: "user", content: "Hello from TypeScript!" }],\n  stream: true,\n});\nfor await (const chunk of stream) {\n  const delta = chunk.choices[0]?.delta as { content?: string; reasoning_content?: string; reasoning?: string } | undefined;\n  const thought = delta?.reasoning_content ?? delta?.reasoning;\n  if (thought) process.stdout.write(thought);\n  if (delta?.content) process.stdout.write(delta.content);\n}`,
     };
   }, [activeModelId, baseUrl, settings?.apiKey]);
 
@@ -133,14 +133,17 @@ export function PlaygroundView({
           if (payload === "[DONE]") continue;
           try {
             const obj = JSON.parse(payload) as {
-              choices?: Array<{ delta?: { content?: string; reasoning_content?: string } }>;
+              choices?: Array<{
+                delta?: { content?: string; reasoning_content?: string; reasoning?: string };
+              }>;
               usage?: { completion_tokens?: number };
               timings?: { predicted_per_second?: number };
             };
             const d = obj.choices?.[0]?.delta;
-            if (d?.reasoning_content) {
+            const deltaReasoning = d?.reasoning_content ?? d?.reasoning;
+            if (deltaReasoning) {
               if (ttft === null) ttft = performance.now() - t0;
-              rawReasoning += d.reasoning_content;
+              rawReasoning += deltaReasoning;
               tokCount += 1;
             }
             if (d?.content) {

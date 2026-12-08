@@ -20,6 +20,7 @@ import {
 import { createAppServer, type AppServerInstance } from "../server/src/index.ts";
 
 let mockUpstream: ReturnType<typeof Bun.serve> | null = null;
+let lastUpstreamChatBody: Record<string, unknown> | null = null;
 let appServer: AppServerInstance | null = null;
 let tempRoot = "";
 let modelFilePath = "";
@@ -101,20 +102,40 @@ beforeAll(() => {
         );
       }
       if (url.pathname === "/v1/chat/completions") {
-        const body = (await req.json()) as { stream?: boolean; model?: string };
+        const body = (await req.json()) as {
+          stream?: boolean;
+          model?: string;
+          messages?: Array<{ role?: string; content?: string }>;
+        } & Record<string, unknown>;
+        lastUpstreamChatBody = body;
+        const wantsThinking = JSON.stringify(body.messages ?? []).includes("__THINK__");
+
         if (body.stream) {
           const enc = new TextEncoder();
           const stream = new ReadableStream({
             start(controller) {
-              const frames = [
-                { choices: [{ delta: { content: "Hello" } }] },
-                { choices: [{ delta: { content: " Qwen4" } }] },
-                {
-                  choices: [{ delta: {} }],
-                  usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
-                  timings: { predicted_per_second: 142.5, prompt_n: 12, predicted_n: 8 },
-                },
-              ];
+              const frames = wantsThinking
+                ? [
+                    { choices: [{ index: 0, delta: { role: "assistant", content: null }, finish_reason: null }] },
+                    { choices: [{ index: 0, delta: { reasoning_content: "Let me" }, finish_reason: null }] },
+                    { choices: [{ index: 0, delta: { reasoning_content: " check." }, finish_reason: null }] },
+                    { choices: [{ index: 0, delta: { content: "Answer" }, finish_reason: null }] },
+                    { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+                    {
+                      choices: [],
+                      usage: { prompt_tokens: 15, completion_tokens: 10, total_tokens: 25 },
+                      timings: { predicted_per_second: 150, prompt_n: 15, predicted_n: 10 },
+                    },
+                  ]
+                : [
+                    { choices: [{ delta: { content: "Hello" } }] },
+                    { choices: [{ delta: { content: " Qwen4" } }] },
+                    {
+                      choices: [{ delta: {} }],
+                      usage: { prompt_tokens: 12, completion_tokens: 8, total_tokens: 20 },
+                      timings: { predicted_per_second: 142.5, prompt_n: 12, predicted_n: 8 },
+                    },
+                  ];
               for (const f of frames) {
                 controller.enqueue(enc.encode(`data: ${JSON.stringify(f)}\n\n`));
               }
@@ -127,6 +148,27 @@ beforeAll(() => {
           });
         }
 
+        if (wantsThinking) {
+          return Response.json({
+            id: "chatcmpl-think",
+            object: "chat.completion",
+            model: body.model ?? "Qwen4-Test-Q4_K_M",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: "Answer",
+                  reasoning_content: "Thought process.",
+                },
+                finish_reason: "stop",
+              },
+            ],
+            usage: { prompt_tokens: 14, completion_tokens: 9, total_tokens: 23 },
+            timings: { predicted_per_second: 135.0 },
+          });
+        }
+
         return Response.json({
           id: "chatcmpl-test",
           object: "chat.completion",
@@ -134,6 +176,20 @@ beforeAll(() => {
           choices: [{ index: 0, message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
           usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
           timings: { predicted_per_second: 120.0 },
+        });
+      }
+      if (url.pathname === "/v1/messages") {
+        const body = (await req.json()) as { model?: string };
+        return Response.json({
+          id: "msg-test",
+          type: "message",
+          role: "assistant",
+          model: body.model ?? "Qwen4-Test-Q4_K_M",
+          content: [
+            { type: "thinking", thinking: "Step 1" },
+            { type: "text", text: "Done" },
+          ],
+          usage: { input_tokens: 6, output_tokens: 4 },
         });
       }
       return new Response("Not Found", { status: 404 });
@@ -174,12 +230,24 @@ describe("llama-host OpenAI API & Control Plane", () => {
     expect(modelsRes.status).toBe(200);
     const modelsJson = (await modelsRes.json()) as {
       object: string;
-      data: Array<{ id: string; meta: { is_qwen4: boolean; mtp_supported: boolean } }>;
+      data: Array<{
+        id: string;
+        capabilities: { reasoning: boolean; tool_calling: boolean };
+        meta: {
+          is_qwen4: boolean;
+          mtp_supported: boolean;
+          reasoning_supported: boolean;
+          thinking_output_mode: string;
+        };
+      }>;
     };
     expect(modelsJson.object).toBe("list");
     expect(modelsJson.data.length).toBe(1);
     expect(modelsJson.data[0].id).toBe("Qwen4-Test-Q4_K_M");
+    expect(modelsJson.data[0].capabilities.reasoning).toBe(true);
     expect(modelsJson.data[0].meta.is_qwen4).toBe(true);
+    expect(modelsJson.data[0].meta.reasoning_supported).toBe(true);
+    expect(modelsJson.data[0].meta.thinking_output_mode).toBe("both");
     expect(modelsJson.data[0].meta.mtp_supported).toBe(true);
 
     const optRes = await fetch(`${appServer!.url}/api/optimize`, {
@@ -510,6 +578,171 @@ describe("llama-host OpenAI API & Control Plane", () => {
     expect(json.models[0].savedConfig?.pleNgramPath).toBe(path.resolve(localNgramPath));
     expect(json.models[0].savedConfig?.pleOffloadToCpu).toBe(true);
     expect(json.models[0].savedConfig?.lazyMode).toBe("on");
+    expect(json.models[0].savedConfig?.reasoningMode).toBe("on");
+    expect(json.models[0].savedConfig?.reasoningEffort).toBe("default");
+    expect(json.models[0].savedConfig?.reasoningBudget).toBe(-1);
+    expect(json.models[0].savedConfig?.reasoningPreserve).toBe(true);
+  });
+
+  test("emits thinking tokens cleanly in all thinkingOutputMode formats, normalizes inbound fields, and proxies /v1/messages", async () => {
+    const parseSse = (raw: string) =>
+      raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.startsWith("data:") && !l.endsWith("[DONE]"))
+        .map((l) => JSON.parse(l.slice(5).trim()) as {
+          choices?: Array<{
+            delta?: { content?: string | null; reasoning_content?: string; reasoning?: string };
+            finish_reason?: string | null;
+          }>;
+        });
+
+    // 1. Default mode: "both" (non-streaming + streaming + inbound normalization)
+    const inboundPayload = {
+      model: "Qwen4-Test-Q4_K_M",
+      messages: [
+        { role: "user", content: "__THINK__ first" },
+        { role: "assistant", content: "ok", reasoning: "prior thought" },
+        { role: "user", content: "__THINK__ again" },
+      ],
+      reasoning: { effort: "medium", max_tokens: 1024 },
+      enable_thinking: true,
+      stream: false,
+    };
+    const nonStreamBoth = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(inboundPayload),
+    });
+    expect(nonStreamBoth.status).toBe(200);
+    const nonStreamBothJson = (await nonStreamBoth.json()) as {
+      choices: Array<{ message: { content: string; reasoning_content?: string; reasoning?: string } }>;
+    };
+    expect(nonStreamBothJson.choices[0].message.reasoning_content).toBe("Thought process.");
+    expect(nonStreamBothJson.choices[0].message.reasoning).toBe("Thought process.");
+    expect(nonStreamBothJson.choices[0].message.content).toBe("Answer");
+
+    // Verify inbound normalization forwarded Qwen4-safe effort & multi-turn reasoning_content
+    expect((lastUpstreamChatBody?.messages as Array<{ reasoning_content?: string }>)[1].reasoning_content).toBe(
+      "prior thought"
+    );
+    expect(lastUpstreamChatBody?.reasoning_effort).toBe("high");
+    expect(lastUpstreamChatBody?.reasoning_budget_tokens).toBe(1024);
+    expect(
+      (lastUpstreamChatBody?.chat_template_kwargs as { enable_thinking?: boolean })?.enable_thinking
+    ).toBe(true);
+
+    const streamBothRes = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...inboundPayload, stream: true }),
+    });
+    expect(streamBothRes.status).toBe(200);
+    const bothFrames = parseSse(await streamBothRes.text());
+    expect(bothFrames[0].choices?.[0].delta?.reasoning).toBeUndefined();
+    expect(bothFrames[1].choices?.[0].delta?.reasoning_content).toBe("Let me");
+    expect(bothFrames[1].choices?.[0].delta?.reasoning).toBe("Let me");
+    expect(bothFrames[3].choices?.[0].delta?.content).toBe("Answer");
+    expect(bothFrames[3].choices?.[0].delta?.reasoning).toBeUndefined();
+
+    // 2. Mode: "reasoning" only
+    await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thinkingOutputMode: "reasoning" }),
+    });
+    const streamReasonRes = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Qwen4-Test-Q4_K_M", messages: [{ role: "user", content: "__THINK__" }], stream: true }),
+    });
+    const reasonFrames = parseSse(await streamReasonRes.text());
+    expect(reasonFrames[1].choices?.[0].delta?.reasoning).toBe("Let me");
+    expect(reasonFrames[1].choices?.[0].delta?.reasoning_content).toBeUndefined();
+
+    // 3. Mode: "reasoning_content" only
+    await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thinkingOutputMode: "reasoning_content" }),
+    });
+    const nonStreamRcRes = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Qwen4-Test-Q4_K_M", messages: [{ role: "user", content: "__THINK__" }], stream: false }),
+    });
+    const rcJson = (await nonStreamRcRes.json()) as {
+      choices: Array<{ message: { reasoning_content?: string; reasoning?: string } }>;
+    };
+    expect(rcJson.choices[0].message.reasoning_content).toBe("Thought process.");
+    expect(rcJson.choices[0].message.reasoning).toBeUndefined();
+
+    // 4. Mode: "inline_tags" (<think>...</think>\n inside content)
+    await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thinkingOutputMode: "inline_tags" }),
+    });
+    const nonStreamInlineRes = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Qwen4-Test-Q4_K_M", messages: [{ role: "user", content: "__THINK__" }], stream: false }),
+    });
+    const inlineJson = (await nonStreamInlineRes.json()) as {
+      choices: Array<{ message: { content: string; reasoning_content?: string; reasoning?: string } }>;
+    };
+    expect(inlineJson.choices[0].message.content).toBe("<think>Thought process.</think>\nAnswer");
+    expect(inlineJson.choices[0].message.reasoning_content).toBeUndefined();
+    expect(inlineJson.choices[0].message.reasoning).toBeUndefined();
+
+    const streamInlineRes = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Qwen4-Test-Q4_K_M", messages: [{ role: "user", content: "__THINK__" }], stream: true }),
+    });
+    const inlineFrames = parseSse(await streamInlineRes.text());
+    const joinedInline = inlineFrames
+      .map((f) => f.choices?.[0]?.delta?.content ?? "")
+      .join("");
+    expect(joinedInline).toBe("<think>Let me check.</think>\nAnswer");
+
+    // 5. Anthropic-style thinking object normalization on /v1/chat/completions
+    const anthropicThinkRes = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: [{ role: "user", content: "__THINK__" }],
+        thinking: { type: "enabled", budget_tokens: 2048 },
+        stream: false,
+      }),
+    });
+    expect(anthropicThinkRes.status).toBe(200);
+    expect(lastUpstreamChatBody?.thinking_budget_tokens).toBe(2048);
+    expect(
+      (lastUpstreamChatBody?.chat_template_kwargs as { enable_thinking?: boolean })?.enable_thinking
+    ).toBe(true);
+
+    // 6. Proxy /v1/messages cleanly
+    const msgRes = await fetch(`${appServer!.url}/v1/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Qwen4-Test-Q4_K_M", messages: [{ role: "user", content: "Hi" }] }),
+    });
+    expect(msgRes.status).toBe(200);
+    const msgJson = (await msgRes.json()) as {
+      type: string;
+      content: Array<{ type: string; thinking?: string; text?: string }>;
+    };
+    expect(msgJson.type).toBe("message");
+    expect(msgJson.content[0]).toEqual({ type: "thinking", thinking: "Step 1" });
+
+    // Restore default "both" mode
+    await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ thinkingOutputMode: "both" }),
+    });
   });
 
   test("exposes saved modelAlias consistently in GET /v1/models and GET /v1/models/:id", async () => {

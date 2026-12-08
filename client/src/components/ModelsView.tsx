@@ -32,7 +32,10 @@ import type {
   OptimizationGoal,
   OptimizationResult,
   PleNgramFileInfo,
+  ReasoningEffortLevel,
+  ReasoningMode,
   ServerLogEntry,
+  ThinkingOutputMode,
   VramBudgetMode,
 } from "@shared/types.ts";
 import { api, formatBytes } from "../lib/api.ts";
@@ -83,7 +86,21 @@ function previewCommand(cfg: HostLaunchConfig | null): string {
   }
 
   if (cfg.jinja) parts.push("--jinja");
-  if (cfg.reasoningFormat !== "none") parts.push(`--reasoning-format ${cfg.reasoningFormat}`);
+  parts.push(`--reasoning ${cfg.reasoningMode ?? "auto"}`);
+  parts.push(`--reasoning-format ${cfg.reasoningFormat ?? "auto"}`);
+  if (cfg.reasoningEffort && cfg.reasoningEffort !== "default") {
+    parts.push(`--reasoning-effort ${cfg.reasoningEffort}`);
+  }
+  if (
+    typeof cfg.reasoningBudget === "number" &&
+    Number.isFinite(cfg.reasoningBudget) &&
+    cfg.reasoningBudget >= 0
+  ) {
+    parts.push(`--reasoning-budget ${Math.round(cfg.reasoningBudget)}`);
+  }
+  if (cfg.reasoningPreserve === false) {
+    parts.push("--no-reasoning-preserve");
+  }
   if (cfg.mtpEnabled) {
     parts.push("--spec-type draft-mtp");
     parts.push(`--spec-draft-n-max ${cfg.mtpDraftNMax}`);
@@ -840,31 +857,66 @@ export function ModelsView({
                     </div>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void copyText(
-                        "harness-json",
-                        JSON.stringify(
-                          {
-                            baseURL: baseUrl,
-                            model: effectiveModelId,
-                            apiKey: settings?.apiKey || "not-needed",
-                          },
-                          null,
-                          2
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label
+                      className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300"
+                      title="OpenAI API thinking output mode (applies live on gateway without restart)"
+                    >
+                      <span className="text-slate-400">Thinking Out:</span>
+                      <select
+                        value={settings?.thinkingOutputMode ?? "both"}
+                        onChange={async (e) => {
+                          const thinkingOutputMode = e.target.value as ThinkingOutputMode;
+                          try {
+                            await api.updateSettings({ thinkingOutputMode });
+                            await onRefreshAll();
+                          } catch (err) {
+                            setErrorMsg((err as Error).message);
+                          }
+                        }}
+                        className="bg-transparent font-mono text-[11px] text-amber-300 focus:outline-none"
+                      >
+                        <option value="both" className="bg-[#0e131d] text-slate-100">
+                          both (reasoning + reasoning_content)
+                        </option>
+                        <option value="reasoning_content" className="bg-[#0e131d] text-slate-100">
+                          reasoning_content only
+                        </option>
+                        <option value="reasoning" className="bg-[#0e131d] text-slate-100">
+                          reasoning only
+                        </option>
+                        <option value="inline_tags" className="bg-[#0e131d] text-slate-100">
+                          inline &lt;think&gt; tags
+                        </option>
+                      </select>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void copyText(
+                          "harness-json",
+                          JSON.stringify(
+                            {
+                              baseURL: baseUrl,
+                              model: effectiveModelId,
+                              apiKey: settings?.apiKey || "not-needed",
+                            },
+                            null,
+                            2
+                          )
                         )
-                      )
-                    }
-                    className="inline-flex items-center gap-1 rounded border border-pink-500/40 bg-pink-500/10 px-2.5 py-1 text-[11px] font-medium text-pink-200 hover:bg-pink-500/20"
-                  >
-                    {copiedKey === "harness-json" ? (
-                      <Check className="h-3 w-3 text-emerald-400" />
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                    {copiedKey === "harness-json" ? "Copied JSON" : "Copy Harness JSON"}
-                  </button>
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-pink-500/40 bg-pink-500/10 px-2.5 py-1 text-[11px] font-medium text-pink-200 hover:bg-pink-500/20"
+                    >
+                      {copiedKey === "harness-json" ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      {copiedKey === "harness-json" ? "Copied JSON" : "Copy Harness JSON"}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="mt-3 grid grid-cols-2 gap-2.5 border-t border-slate-800/80 pt-3 text-xs sm:grid-cols-4">
@@ -1430,7 +1482,27 @@ export function ModelsView({
                     </div>
 
                     <div>
-                      <label className="mb-1 block text-slate-400">Reasoning Format</label>
+                      <label className="mb-1 block text-slate-400">Thinking Mode (--reasoning)</label>
+                      <select
+                        value={config.reasoningMode ?? "auto"}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            reasoningMode: e.target.value as ReasoningMode,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      >
+                        <option value="on">on (always emit thinking)</option>
+                        <option value="auto">auto (template default)</option>
+                        <option value="off">off (disable thinking)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">
+                        Reasoning Format (--reasoning-format)
+                      </label>
                       <select
                         value={config.reasoningFormat}
                         onChange={(e) =>
@@ -1442,12 +1514,57 @@ export function ModelsView({
                         className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
                       >
                         <option value="auto">auto (Qwen4/Thinking)</option>
-                        <option value="deepseek">deepseek</option>
-                        <option value="none">none</option>
+                        <option value="deepseek">deepseek (split reasoning_content)</option>
+                        <option value="deepseek-legacy">deepseek-legacy (content + reasoning)</option>
+                        <option value="none">none (raw &lt;think&gt; in content)</option>
                       </select>
                     </div>
 
                     <div>
+                      <label className="mb-1 block text-slate-400">
+                        Reasoning Effort (--reasoning-effort)
+                      </label>
+                      <select
+                        value={config.reasoningEffort ?? "default"}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            reasoningEffort: e.target.value as ReasoningEffortLevel,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      >
+                        <option value="default">default (template)</option>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                        <option value="minimal">minimal</option>
+                        <option value="max">max</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">
+                        Reasoning Budget (-1 = unlimited)
+                      </label>
+                      <input
+                        type="number"
+                        min={-1}
+                        step={256}
+                        value={config.reasoningBudget ?? -1}
+                        onChange={(e) => {
+                          const v = Number.parseInt(e.target.value, 10);
+                          setConfig({
+                            ...config,
+                            reasoningBudget: Number.isFinite(v) ? Math.max(-1, v) : -1,
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+
+                    <div className="col-span-2">
                       <label className="mb-1 block text-slate-400">OpenAI Model Alias</label>
                       <input
                         type="text"
@@ -1488,6 +1605,17 @@ export function ModelsView({
                           className="h-3.5 w-3.5 rounded accent-amber-400"
                         />
                         <span>Jinja Templates (--jinja)</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={config.reasoningPreserve ?? true}
+                          onChange={(e) =>
+                            setConfig({ ...config, reasoningPreserve: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 rounded accent-amber-400"
+                        />
+                        <span>Preserve Reasoning (--reasoning-preserve)</span>
                       </label>
                       <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
                         <input
