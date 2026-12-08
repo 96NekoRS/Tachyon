@@ -1,0 +1,8 @@
+node_modules/
+client/dist/
+data/
+runtime/
+models/
+*.log
+.env
+.env.local

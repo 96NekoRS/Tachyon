@@ -1,0 +1,1497 @@
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Cpu,
+  Download,
+  FolderPlus,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
+  Sparkles,
+  Square,
+  Terminal,
+  Trophy,
+  Wand2,
+  X,
+  Zap,
+} from "lucide-react";
+import type {
+  AppSettings,
+  BenchmarkStatus,
+  DownloadProgress,
+  GgufModelInfo,
+  HostLaunchConfig,
+  HostProcessState,
+  HuggingFaceFileItem,
+  OptimizationGoal,
+  OptimizationResult,
+  ServerLogEntry,
+  VramBudgetMode,
+} from "@shared/types.ts";
+import { api, formatBytes } from "../lib/api.ts";
+import { StackedVramBar } from "./Charts.tsx";
+
+const HF_PRESETS = [
+  { label: "Qwen3.5 / Qwen4 (Search Unsloth)", repo: "unsloth/Qwen3.5-27B-GGUF" },
+  { label: "Qwen2.5-0.5B-Instruct (Fast Smoke Test)", repo: "Qwen/Qwen2.5-0.5B-Instruct-GGUF" },
+  { label: "Bartowski GGUF Releases", repo: "bartowski" },
+];
+
+function previewCommand(cfg: HostLaunchConfig | null): string {
+  if (!cfg) return "";
+  const parts = [
+    "llama-server",
+    "-m",
+    `"${cfg.modelPath}"`,
+    "--host 127.0.0.1",
+    `--port ${cfg.port}`,
+    `--alias "${cfg.modelAlias}"`,
+    "--metrics --slots",
+    `-ngl ${cfg.gpuLayers}`,
+    `-c ${cfg.ctxSize}`,
+    `-b ${cfg.batchSize}`,
+    `-ub ${cfg.ubatchSize}`,
+    `-fa ${cfg.flashAttn}`,
+    `-ctk ${cfg.cacheTypeK}`,
+    `-ctv ${cfg.cacheTypeV}`,
+    `-t ${cfg.threads}`,
+    `-tb ${cfg.threadsBatch}`,
+    `-np ${cfg.parallel}`,
+    `--fit ${cfg.fitMode}`,
+  ];
+  if (cfg.fitMode === "on" && cfg.fitTargetMiB > 0) parts.push(`--fit-target ${cfg.fitTargetMiB}`);
+  if (cfg.moeOffloadMode === "all") parts.push("--cpu-moe");
+  if (cfg.moeOffloadMode === "partial" && cfg.nCpuMoe > 0) parts.push(`--n-cpu-moe ${cfg.nCpuMoe}`);
+  if (cfg.mlock) parts.push("--mlock");
+  if (cfg.noMmap) parts.push("--no-mmap");
+  if (cfg.jinja) parts.push("--jinja");
+  if (cfg.reasoningFormat !== "none") parts.push(`--reasoning-format ${cfg.reasoningFormat}`);
+  if (cfg.mtpEnabled) {
+    parts.push("--spec-type draft-mtp");
+    parts.push(`--spec-draft-n-max ${cfg.mtpDraftNMax}`);
+    if (cfg.mtpDraftNMin > 0) parts.push(`--spec-draft-n-min ${cfg.mtpDraftNMin}`);
+    if (cfg.mtpDraftPMin !== null) parts.push(`--spec-draft-p-min ${cfg.mtpDraftPMin}`);
+    parts.push(`--spec-draft-sampling ${cfg.mtpSampling}`);
+    parts.push(
+      cfg.mtpBackendSampling ? "--spec-draft-backend-sampling" : "--no-spec-draft-backend-sampling"
+    );
+    if (cfg.mtpSidecarPath) {
+      parts.push(`--spec-draft-model "${cfg.mtpSidecarPath}"`);
+      parts.push(`--spec-draft-ngl ${cfg.mtpDraftGpuLayers}`);
+    }
+  }
+  for (const extra of cfg.extraArgs ?? []) {
+    if (extra.trim()) parts.push(extra.trim());
+  }
+  return parts.join(" ");
+}
+
+function configsEqual(a: HostLaunchConfig | null, b: HostLaunchConfig | null | undefined): boolean {
+  if (!a || !b) return false;
+  return JSON.stringify({ ...a, port: 0 }) === JSON.stringify({ ...b, port: 0 });
+}
+
+export function ModelsView({
+  models,
+  host,
+  settings,
+  benchmark,
+  downloads,
+  logs,
+  onRefreshModels,
+  onRefreshAll,
+}: {
+  models: GgufModelInfo[];
+  host: HostProcessState | null;
+  settings: AppSettings | null;
+  benchmark: BenchmarkStatus | null;
+  downloads: Record<string, DownloadProgress>;
+  logs: ServerLogEntry[];
+  onRefreshModels: () => Promise<void>;
+  onRefreshAll: () => Promise<void>;
+}) {
+  const [search, setSearch] = useState("");
+  const [selectedPath, setSelectedPath] = useState<string | null>(
+    host?.activeModel?.path ?? settings?.lastModelPath ?? models[0]?.path ?? null
+  );
+  const [goal, setGoal] = useState<OptimizationGoal>("balanced");
+  const [vramMode, setVramMode] = useState<VramBudgetMode>(
+    settings?.autoOptimizeVramMode ?? "free"
+  );
+  const [headroomMiB, setHeadroomMiB] = useState<number>(
+    settings?.autoOptimizeHeadroomMiB ?? 1024
+  );
+
+  const [optResult, setOptResult] = useState<OptimizationResult | null>(null);
+  const [config, setConfig] = useState<HostLaunchConfig | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [saveNotice, setSaveNotice] = useState<string | null>(null);
+  const [showLogs, setShowLogs] = useState(false);
+
+  // Add directory modal
+  const [addDirOpen, setAddDirOpen] = useState(false);
+  const [newDirInput, setNewDirInput] = useState("");
+
+  // HF download modal
+  const [hfOpen, setHfOpen] = useState(false);
+  const [hfRepo, setHfRepo] = useState("Qwen/Qwen2.5-0.5B-Instruct-GGUF");
+  const [hfFiles, setHfFiles] = useState<HuggingFaceFileItem[]>([]);
+  const [hfSelected, setHfSelected] = useState<Record<string, boolean>>({});
+  const [hfLoading, setHfLoading] = useState(false);
+  const [hfError, setHfError] = useState<string | null>(null);
+
+  const filteredModels = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return models;
+    return models.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        m.architecture.toLowerCase().includes(q) ||
+        m.quantType.toLowerCase().includes(q)
+    );
+  }, [models, search]);
+
+  const selectedModel = useMemo(
+    () => models.find((m) => m.path === selectedPath) ?? models[0] ?? null,
+    [models, selectedPath]
+  );
+
+  useEffect(() => {
+    if (!selectedModel) {
+      setConfig(null);
+      setOptResult(null);
+      return;
+    }
+    if (selectedPath !== selectedModel.path) {
+      setSelectedPath(selectedModel.path);
+    }
+
+    // Populate with active config, saved profile, or run analytical optimizer automatically
+    if (host?.activeConfig && host.activeConfig.modelPath === selectedModel.path) {
+      setConfig(host.activeConfig);
+    } else if (selectedModel.savedConfig) {
+      setConfig(selectedModel.savedConfig);
+    }
+
+    void api
+      .optimizeModel({
+        modelPath: selectedModel.path,
+        goal,
+        vramBudgetMode: vramMode,
+        headroomMiB,
+      })
+      .then((res) => {
+        setOptResult(res);
+        if (
+          !(host?.activeConfig && host.activeConfig.modelPath === selectedModel.path) &&
+          !selectedModel.savedConfig
+        ) {
+          setConfig(res.config);
+        }
+      })
+      .catch(() => {
+        // ignore
+      });
+  }, [selectedModel?.path]);
+
+  const runOptimize = async (nextGoal = goal, nextVramMode = vramMode, nextHeadroom = headroomMiB) => {
+    if (!selectedModel) return;
+    setBusyAction("optimize");
+    setErrorMsg(null);
+    try {
+      const res = await api.optimizeModel({
+        modelPath: selectedModel.path,
+        goal: nextGoal,
+        vramBudgetMode: nextVramMode,
+        headroomMiB: nextHeadroom,
+      });
+      setOptResult(res);
+      setConfig(res.config);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLaunch = async () => {
+    if (!config) return;
+    setBusyAction("launch");
+    setErrorMsg(null);
+    setShowLogs(true);
+    try {
+      await api.startHost(config);
+      await onRefreshAll();
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStop = async () => {
+    setBusyAction("stop");
+    try {
+      await api.stopHost();
+      await onRefreshAll();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSaveProfile = async () => {
+    if (!selectedModel || !config) return;
+    setBusyAction("save");
+    setErrorMsg(null);
+    try {
+      await api.saveModelProfile(selectedModel.path, config);
+      if (
+        settings &&
+        (settings.autoOptimizeVramMode !== vramMode ||
+          settings.autoOptimizeHeadroomMiB !== headroomMiB)
+      ) {
+        await api.updateSettings({
+          autoOptimizeVramMode: vramMode,
+          autoOptimizeHeadroomMiB: headroomMiB,
+        });
+      }
+      await onRefreshModels();
+      setSaveNotice("Settings saved");
+      setTimeout(() => setSaveNotice(null), 2500);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleResetProfile = async () => {
+    if (!selectedModel) return;
+    setBusyAction("reset");
+    setErrorMsg(null);
+    try {
+      await api.deleteModelProfile(selectedModel.path);
+      await onRefreshModels();
+      const res = await api.optimizeModel({
+        modelPath: selectedModel.path,
+        goal,
+        vramBudgetMode: vramMode,
+        headroomMiB,
+      });
+      setOptResult(res);
+      setConfig(res.config);
+      setSaveNotice("Saved settings cleared");
+      setTimeout(() => setSaveNotice(null), 2500);
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleStartBenchmark = async () => {
+    if (!selectedModel) return;
+    setErrorMsg(null);
+    try {
+      await api.startBenchmark({
+        modelPath: selectedModel.path,
+        goal,
+        vramBudgetMode: vramMode,
+        headroomMiB,
+      });
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    }
+  };
+
+  const handleRescan = async () => {
+    setBusyAction("scan");
+    try {
+      await api.scanModels();
+      await onRefreshModels();
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAddDirectory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const dir = newDirInput.trim();
+    if (!dir || !settings) return;
+    const nextDirs = [...new Set([...settings.modelDirs, dir])];
+    await api.updateSettings({ modelDirs: nextDirs });
+    setNewDirInput("");
+    setAddDirOpen(false);
+    await onRefreshAll();
+  };
+
+  const handleFetchHf = async () => {
+    setHfLoading(true);
+    setHfError(null);
+    try {
+      const res = await api.listHfFiles(hfRepo);
+      setHfFiles(res.files);
+      setHfSelected({});
+    } catch (err) {
+      setHfError((err as Error).message);
+    } finally {
+      setHfLoading(false);
+    }
+  };
+
+  const handleDownloadHf = async () => {
+    const chosen = Object.entries(hfSelected)
+      .filter(([, checked]) => checked)
+      .map(([p]) => p);
+    if (chosen.length === 0) return;
+    try {
+      await api.downloadHfFiles({ repoId: hfRepo, filePaths: chosen });
+      setHfOpen(false);
+    } catch (err) {
+      setHfError((err as Error).message);
+    }
+  };
+
+  const activeDownloads = Object.values(downloads).filter(
+    (d) => d.kind === "model" && (d.status === "downloading" || d.status === "extracting")
+  );
+
+  const isThisModelRunning =
+    host?.state === "running" && host.activeModel?.path === selectedModel?.path;
+  const isHostBusy = host?.state === "loading";
+  const hasSavedProfile = Boolean(selectedModel?.savedConfig);
+  const isDirty = Boolean(
+    config && (!hasSavedProfile || !configsEqual(config, selectedModel?.savedConfig))
+  );
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold text-white">Models, Auto-Optimizer & Qwen4 MTP</h1>
+          <p className="text-xs text-slate-400">
+            Inspect GGUF architectures, compute optimal VRAM/MTP configs, or run empirical benchmarks
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setAddDirOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600"
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+            Add Folder
+          </button>
+          <button
+            type="button"
+            onClick={() => setHfOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-pink-500/40 bg-pink-500/15 px-3 py-1.5 text-xs font-medium text-pink-300 hover:bg-pink-500/25"
+          >
+            <Download className="h-3.5 w-3.5" />
+            Download GGUF
+          </button>
+          <button
+            type="button"
+            disabled={busyAction === "scan"}
+            onClick={handleRescan}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${busyAction === "scan" ? "animate-spin" : ""}`} />
+            Rescan
+          </button>
+        </div>
+      </div>
+
+      {/* Active model downloads */}
+      {activeDownloads.map((dl) => (
+        <div
+          key={dl.id}
+          className="flex items-center justify-between gap-4 rounded-xl border border-pink-500/30 bg-pink-500/10 p-3 text-xs"
+        >
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center justify-between">
+              <span className="truncate font-medium text-pink-200">{dl.message}</span>
+              <span className="font-mono text-pink-300">
+                {dl.percent !== null ? `${dl.percent}%` : ""} ({formatBytes(dl.speedBytesPerSec)}/s)
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className="h-full rounded-full bg-pink-500 transition-all"
+                style={{ width: `${dl.percent ?? 15}%` }}
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => api.cancelHfDownload(dl.id)}
+            className="rounded border border-slate-700 px-2 py-1 text-slate-300 hover:bg-slate-800"
+          >
+            Cancel
+          </button>
+        </div>
+      ))}
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        {/* Left: Model Inventory */}
+        <div className="space-y-3 rounded-xl border border-slate-800/80 bg-[#0e131d] p-3.5 lg:col-span-4">
+          <div className="relative">
+            <Search className="pointer-events-none absolute top-2.5 left-3 h-3.5 w-3.5 text-slate-500" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Filter local GGUFs..."
+              className="w-full rounded-lg border border-slate-800 bg-[#080a0f] py-2 pr-3 pl-8 text-xs text-slate-200 placeholder-slate-500 focus:border-pink-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div className="max-h-[580px] space-y-2 overflow-y-auto pr-1">
+            {filteredModels.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-400">
+                <p>No GGUF files found in configured directories:</p>
+                <p className="mt-1 font-mono text-[11px] text-slate-500">
+                  {settings?.modelDirs.join(", ")}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setHfOpen(true)}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-pink-500"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download a GGUF Model
+                </button>
+              </div>
+            ) : (
+              filteredModels.map((m) => {
+                const selected = selectedModel?.path === m.path;
+                const running = host?.state === "running" && host.activeModel?.path === m.path;
+                const hasMtp = m.mtpEmbedded || m.sidecarMtpPaths.length > 0;
+                return (
+                  <button
+                    key={m.path}
+                    type="button"
+                    onClick={() => setSelectedPath(m.path)}
+                    className={`w-full rounded-lg border p-3 text-left transition ${
+                      selected
+                        ? "border-pink-500/60 bg-pink-500/10"
+                        : "border-slate-800/80 bg-[#0a0f18] hover:border-slate-700"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <span className="truncate text-xs font-semibold text-slate-100" title={m.name}>
+                        {m.name}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        {m.savedConfig && (
+                          <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/25">
+                            Saved
+                          </span>
+                        )}
+                        {running && (
+                          <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                            LIVE
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span
+                        className={`rounded px-1.5 py-0.5 font-mono font-semibold ${
+                          m.isQwen4
+                            ? "bg-pink-500/20 text-pink-300"
+                            : "bg-slate-800 text-slate-300"
+                        }`}
+                      >
+                        {m.architecture}
+                      </span>
+                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-cyan-300">
+                        {m.quantType}
+                      </span>
+                      <span className="font-mono text-slate-400">
+                        {formatBytes(m.fileSizeBytes)}
+                      </span>
+                      {hasMtp && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-300">
+                          <Zap className="h-2.5 w-2.5" />
+                          MTP
+                        </span>
+                      )}
+                      {m.isMoe && (
+                        <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-violet-300">
+                          MoE {m.expertUsedCount}/{m.expertCount}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+
+        {/* Right: Inspector + Auto-Optimizer + Config */}
+        <div className="space-y-4 lg:col-span-8">
+          {!selectedModel || !config ? (
+            <div className="flex h-64 items-center justify-center rounded-xl border border-slate-800/80 bg-[#0e131d] text-sm text-slate-400">
+              Select or download a GGUF model to inspect architecture & optimize launch settings.
+            </div>
+          ) : (
+            <>
+              {/* Model Architecture Summary */}
+              <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-base font-semibold text-white">{selectedModel.name}</h2>
+                      {selectedModel.isQwen4 && (
+                        <span className="rounded-full bg-pink-500/20 px-2 py-0.5 text-[11px] font-semibold text-pink-300 ring-1 ring-pink-500/30">
+                          Qwen4 Architecture
+                        </span>
+                      )}
+                      {(selectedModel.mtpEmbedded || selectedModel.sidecarMtpPaths.length > 0) && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
+                          <Zap className="h-3 w-3" />
+                          {selectedModel.mtpEmbedded
+                            ? `Embedded MTP (${selectedModel.nextnPredictLayers} NextN layer · ${formatBytes(
+                                selectedModel.mtpSizeBytes
+                              )})`
+                            : `Sidecar MTP Available (${selectedModel.sidecarMtpPaths.length})`}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-1 truncate font-mono text-[11px] text-slate-500">
+                      {selectedModel.path}
+                    </p>
+                    <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
+                      {saveNotice ? (
+                        <span className="font-medium text-emerald-400">{saveNotice}</span>
+                      ) : isDirty ? (
+                        <span className="text-amber-300">
+                          {hasSavedProfile
+                            ? "Unsaved changes (differs from saved profile)"
+                            : "Not saved yet"}
+                        </span>
+                      ) : hasSavedProfile ? (
+                        <span className="text-emerald-400">
+                          Saved profile
+                          {selectedModel.savedProfileUpdatedAt
+                            ? ` · ${new Date(selectedModel.savedProfileUpdatedAt).toLocaleString()}`
+                            : ""}
+                        </span>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {hasSavedProfile && (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={handleResetProfile}
+                        title="Clear saved settings and restore analytical defaults"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-300 hover:border-slate-600 hover:text-white disabled:opacity-50"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Reset Saved
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busyAction !== null || (hasSavedProfile && !isDirty)}
+                      onClick={handleSaveProfile}
+                      className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition disabled:opacity-50 ${
+                        isDirty || !hasSavedProfile
+                          ? "border border-emerald-500/50 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
+                          : "border border-slate-700 bg-slate-900 text-slate-400"
+                      }`}
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {busyAction === "save"
+                        ? "Saving..."
+                        : isDirty || !hasSavedProfile
+                        ? "Save Settings"
+                        : "Saved"}
+                    </button>
+                    {isThisModelRunning || isHostBusy ? (
+                      <button
+                        type="button"
+                        disabled={busyAction === "stop"}
+                        onClick={handleStop}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                        Stop
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      disabled={busyAction === "launch"}
+                      onClick={handleLaunch}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-pink-500 disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      {isThisModelRunning ? "Apply & Restart" : "Launch Model"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-2 gap-2.5 border-t border-slate-800/80 pt-3 text-xs sm:grid-cols-4">
+                  <div>
+                    <span className="text-slate-400">Size / Shards</span>
+                    <div className="font-mono font-medium text-slate-100">
+                      {formatBytes(selectedModel.fileSizeBytes)} ({selectedModel.shardCount} file
+                      {selectedModel.shardCount > 1 ? "s" : ""})
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Layers (Full / Rec)</span>
+                    <div className="font-mono font-medium text-slate-100">
+                      {selectedModel.blockCount} ({selectedModel.fullAttentionLayerCount} /{" "}
+                      {selectedModel.recurrentLayerCount})
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Max Context</span>
+                    <div className="font-mono font-medium text-slate-100">
+                      {selectedModel.contextLength.toLocaleString()} tok
+                    </div>
+                  </div>
+                  <div>
+                    <span className="text-slate-400">Heads (Q / KV)</span>
+                    <div className="font-mono font-medium text-slate-100">
+                      {selectedModel.headCount} / {selectedModel.headCountKv}
+                    </div>
+                  </div>
+                </div>
+
+                {errorMsg && (
+                  <div className="mt-3 flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                    <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+                    <span>{errorMsg}</span>
+                  </div>
+                )}
+              </div>
+
+              {/* Automatic Optimal Settings Finder */}
+              <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4 text-pink-400" />
+                    <h3 className="text-sm font-semibold text-white">Automatic Optimal Settings</h3>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={busyAction === "optimize"}
+                      onClick={() => runOptimize()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-pink-300 ring-1 ring-pink-500/30 hover:bg-slate-700"
+                    >
+                      <Wand2 className="h-3.5 w-3.5" />
+                      Auto-Optimize
+                    </button>
+
+                    {benchmark?.running ? (
+                      <button
+                        type="button"
+                        onClick={() => api.cancelBenchmark()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+                      >
+                        Cancel Benchmark ({benchmark.currentIndex}/{benchmark.totalCandidates})
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={handleStartBenchmark}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/25"
+                      >
+                        <Trophy className="h-3.5 w-3.5" />
+                        Benchmark Auto-Tune
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">Optimization Goal</label>
+                    <select
+                      value={goal}
+                      onChange={(e) => {
+                        const g = e.target.value as OptimizationGoal;
+                        setGoal(g);
+                        void runOptimize(g, vramMode, headroomMiB);
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 text-xs text-slate-100"
+                    >
+                      <option value="balanced">Balanced (Speed + Context)</option>
+                      <option value="max_speed">Max Decode Speed (tok/s)</option>
+                      <option value="max_context">Max Context Window</option>
+                      <option value="low_power">Low Power / Efficiency (tok/W)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">VRAM Budget Mode</label>
+                    <select
+                      value={vramMode}
+                      onChange={(e) => {
+                        const m = e.target.value as VramBudgetMode;
+                        setVramMode(m);
+                        void runOptimize(goal, m, headroomMiB);
+                      }}
+                      className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 text-xs text-slate-100"
+                    >
+                      <option value="free">Respect Currently Free VRAM</option>
+                      <option value="total">Assume Dedicated Total VRAM</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      Safety Headroom ({headroomMiB} MiB)
+                    </label>
+                    <input
+                      type="range"
+                      min={512}
+                      max={3072}
+                      step={256}
+                      value={headroomMiB}
+                      onChange={(e) => {
+                        const h = Number(e.target.value);
+                        setHeadroomMiB(h);
+                        void runOptimize(goal, vramMode, h);
+                      }}
+                      className="mt-1.5 w-full accent-pink-500"
+                    />
+                  </div>
+                </div>
+
+                {optResult && (
+                  <div className="space-y-3 rounded-lg border border-slate-800 bg-[#0a0e17] p-3">
+                    <StackedVramBar vram={optResult.vram} />
+
+                    <div className="flex flex-wrap items-center gap-4 text-xs text-slate-300 tabular-nums">
+                      <span>
+                        GPU Residency:{" "}
+                        <strong className="font-mono text-white">{optResult.gpuOffloadPct}%</strong>
+                      </span>
+                      <span>
+                        Est. Speed:{" "}
+                        <strong className="font-mono text-pink-400">
+                          ~{optResult.estimatedTokPerSec} tok/s
+                        </strong>
+                      </span>
+                      <span>
+                        Est. RAM:{" "}
+                        <strong className="font-mono text-violet-300">
+                          {(optResult.estimatedRamMiB / 1024).toFixed(2)} GB
+                        </strong>
+                      </span>
+                    </div>
+
+                    {optResult.notes.length > 0 && (
+                      <ul className="space-y-1 text-[11px] text-slate-300">
+                        {optResult.notes.map((n, i) => (
+                          <li key={i} className="flex items-start gap-1.5">
+                            <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <span>{n}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+
+                    {optResult.warnings.length > 0 && (
+                      <ul className="space-y-1 text-[11px] text-amber-200">
+                        {optResult.warnings.map((w, i) => (
+                          <li key={i} className="flex items-start gap-1.5">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                            <span>{w}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {/* Live / Saved Benchmark Results */}
+                {benchmark &&
+                  benchmark.modelPath === selectedModel.path &&
+                  benchmark.candidates.length > 0 && (
+                    <div className="rounded-lg border border-cyan-500/30 bg-[#09111b] p-3">
+                      <div className="mb-2 flex items-center justify-between text-xs">
+                        <span className="font-semibold text-cyan-200">{benchmark.message}</span>
+                        {benchmark.winnerId && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const win = benchmark.candidates.find(
+                                (c) => c.id === benchmark.winnerId
+                              );
+                              if (win) setConfig(win.config);
+                            }}
+                            className="rounded bg-cyan-500/20 px-2 py-0.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/30"
+                          >
+                            Apply Winner
+                          </button>
+                        )}
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-[11px] tabular-nums">
+                          <thead>
+                            <tr className="border-b border-slate-800 text-slate-400">
+                              <th className="py-1.5 pr-2">Candidate</th>
+                              <th className="py-1.5 pr-2">Status</th>
+                              <th className="py-1.5 pr-2 text-right">Gen tok/s</th>
+                              <th className="py-1.5 pr-2 text-right">TTFT</th>
+                              <th className="py-1.5 pr-2 text-right">MTP Acc</th>
+                              <th className="py-1.5 pr-2 text-right">Power</th>
+                              <th className="py-1.5 text-right">Score</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/50">
+                            {benchmark.candidates.map((c) => {
+                              const isWinner = benchmark.winnerId === c.id;
+                              return (
+                                <tr
+                                  key={c.id}
+                                  className={isWinner ? "bg-emerald-500/10" : ""}
+                                >
+                                  <td className="py-1.5 pr-2 font-medium text-slate-200">
+                                    {isWinner && "★ "}
+                                    {c.label}
+                                  </td>
+                                  <td className="py-1.5 pr-2 capitalize text-slate-400">
+                                    {c.status}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right font-mono text-pink-300">
+                                    {c.generationTokPerSec !== null
+                                      ? c.generationTokPerSec.toFixed(1)
+                                      : "—"}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right font-mono text-slate-300">
+                                    {c.ttftMs !== null ? `${c.ttftMs} ms` : "—"}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right font-mono text-amber-300">
+                                    {c.mtpAcceptanceRatePct !== null
+                                      ? `${c.mtpAcceptanceRatePct.toFixed(1)}%`
+                                      : "—"}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right font-mono text-slate-300">
+                                    {c.avgGpuPowerW !== null ? `${c.avgGpuPowerW} W` : "—"}
+                                  </td>
+                                  <td className="py-1.5 text-right font-mono font-semibold text-white">
+                                    {c.score !== null ? c.score.toFixed(1) : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+              </div>
+
+              {/* Categorized Launch Configuration Editor */}
+              <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
+                {/* GPU & Memory */}
+                <div className="space-y-3 rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+                  <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    <Cpu className="h-3.5 w-3.5 text-cyan-400" />
+                    GPU Offload, Context & KV Cache
+                  </h4>
+
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="mb-1 block text-slate-400">GPU Layers (-ngl)</label>
+                      <input
+                        type="text"
+                        value={String(config.gpuLayers)}
+                        onChange={(e) => {
+                          const v = e.target.value.trim();
+                          setConfig({
+                            ...config,
+                            gpuLayers:
+                              v === "all" || v === "auto"
+                                ? v
+                                : Math.max(0, Number.parseInt(v || "0", 10) || 0),
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Context Size (-c)</label>
+                      <input
+                        type="number"
+                        step={1024}
+                        min={512}
+                        max={selectedModel.contextLength}
+                        value={config.ctxSize}
+                        onChange={(e) =>
+                          setConfig({ ...config, ctxSize: Number(e.target.value) || 4096 })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">KV Cache K (-ctk)</label>
+                      <select
+                        value={config.cacheTypeK}
+                        onChange={(e) =>
+                          setConfig({ ...config, cacheTypeK: e.target.value as HostLaunchConfig["cacheTypeK"] })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      >
+                        <option value="f16">f16</option>
+                        <option value="bf16">bf16</option>
+                        <option value="q8_0">q8_0</option>
+                        <option value="q4_0">q4_0</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">KV Cache V (-ctv)</label>
+                      <select
+                        value={config.cacheTypeV}
+                        onChange={(e) =>
+                          setConfig({ ...config, cacheTypeV: e.target.value as HostLaunchConfig["cacheTypeV"] })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      >
+                        <option value="f16">f16</option>
+                        <option value="bf16">bf16</option>
+                        <option value="q8_0">q8_0</option>
+                        <option value="q4_0">q4_0</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Flash Attention (-fa)</label>
+                      <select
+                        value={config.flashAttn}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            flashAttn: e.target.value as HostLaunchConfig["flashAttn"],
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      >
+                        <option value="on">on</option>
+                        <option value="auto">auto</option>
+                        <option value="off">off</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">MoE CPU Offload</label>
+                      <select
+                        value={config.moeOffloadMode}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            moeOffloadMode: e.target.value as HostLaunchConfig["moeOffloadMode"],
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 text-slate-100"
+                      >
+                        <option value="none">None (All GPU)</option>
+                        <option value="partial">Partial (--n-cpu-moe)</option>
+                        <option value="all">All Experts (--cpu-moe)</option>
+                      </select>
+                    </div>
+
+                    {config.moeOffloadMode === "partial" && (
+                      <div>
+                        <label className="mb-1 block text-slate-400">CPU MoE Layers</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={selectedModel.blockCount}
+                          value={config.nCpuMoe}
+                          onChange={(e) =>
+                            setConfig({ ...config, nCpuMoe: Number(e.target.value) || 1 })
+                          }
+                          className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                        />
+                      </div>
+                    )}
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Batch / uBatch</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="number"
+                          value={config.batchSize}
+                          onChange={(e) =>
+                            setConfig({ ...config, batchSize: Number(e.target.value) || 2048 })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        />
+                        <input
+                          type="number"
+                          value={config.ubatchSize}
+                          onChange={(e) =>
+                            setConfig({ ...config, ubatchSize: Number(e.target.value) || 512 })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Threads / Batch (-t / -tb)</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="number"
+                          min={1}
+                          max={256}
+                          value={config.threads}
+                          onChange={(e) =>
+                            setConfig({ ...config, threads: Math.max(1, Number(e.target.value) || 1) })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        />
+                        <input
+                          type="number"
+                          min={1}
+                          max={256}
+                          value={config.threadsBatch}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              threadsBatch: Math.max(1, Number(e.target.value) || 1),
+                            })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Parallel Slots (-np)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={64}
+                        value={config.parallel}
+                        onChange={(e) =>
+                          setConfig({ ...config, parallel: Math.max(1, Number(e.target.value) || 1) })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Auto-Fit (--fit)</label>
+                      <div className="flex gap-1.5">
+                        <select
+                          value={config.fitMode}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              fitMode: e.target.value as HostLaunchConfig["fitMode"],
+                            })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        >
+                          <option value="off">off</option>
+                          <option value="on">on</option>
+                        </select>
+                        <input
+                          type="number"
+                          min={0}
+                          step={256}
+                          disabled={config.fitMode !== "on"}
+                          title="Fit target margin (MiB)"
+                          value={config.fitTargetMiB}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              fitTargetMiB: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100 disabled:opacity-40"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="col-span-2 flex flex-wrap gap-4 pt-1">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={config.mlock}
+                          onChange={(e) => setConfig({ ...config, mlock: e.target.checked })}
+                          className="h-3.5 w-3.5 rounded accent-cyan-400"
+                        />
+                        <span>Lock RAM (--mlock)</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={config.noMmap}
+                          onChange={(e) => setConfig({ ...config, noMmap: e.target.checked })}
+                          className="h-3.5 w-3.5 rounded accent-cyan-400"
+                        />
+                        <span>Disable mmap (--no-mmap)</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Qwen4 & MTP Speculative Decoding */}
+                <div className="space-y-3 rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+                  <div className="flex items-center justify-between">
+                    <h4 className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-slate-300">
+                      <Zap className="h-3.5 w-3.5 text-amber-400" />
+                      Qwen4 & MTP Speculative Decoding
+                    </h4>
+                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs">
+                      <input
+                        type="checkbox"
+                        checked={config.mtpEnabled}
+                        onChange={(e) => setConfig({ ...config, mtpEnabled: e.target.checked })}
+                        className="h-4 w-4 rounded accent-amber-400"
+                      />
+                      <span className="font-medium text-amber-300">Enable MTP</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-3 text-xs">
+                    <div>
+                      <label className="mb-1 block text-slate-400">Draft N Max (--spec-draft-n-max)</label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={8}
+                        disabled={!config.mtpEnabled}
+                        value={config.mtpDraftNMax}
+                        onChange={(e) =>
+                          setConfig({ ...config, mtpDraftNMax: Number(e.target.value) || 2 })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 disabled:opacity-40"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Draft Sampling</label>
+                      <select
+                        disabled={!config.mtpEnabled}
+                        value={config.mtpSampling}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            mtpSampling: e.target.value as HostLaunchConfig["mtpSampling"],
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 text-slate-100 disabled:opacity-40"
+                      >
+                        <option value="probabilistic">probabilistic</option>
+                        <option value="greedy">greedy</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">Reasoning Format</label>
+                      <select
+                        value={config.reasoningFormat}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            reasoningFormat: e.target.value as HostLaunchConfig["reasoningFormat"],
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      >
+                        <option value="auto">auto (Qwen4/Thinking)</option>
+                        <option value="deepseek">deepseek</option>
+                        <option value="none">none</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">OpenAI Model Alias</label>
+                      <input
+                        type="text"
+                        value={config.modelAlias}
+                        onChange={(e) => setConfig({ ...config, modelAlias: e.target.value })}
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+
+                    <div className="col-span-2">
+                      <label className="mb-1 block text-slate-400">
+                        Sidecar MTP GGUF (leave empty for embedded Qwen4 NextN weights)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={
+                          selectedModel.mtpEmbedded
+                            ? "Using embedded NextN layers inside model GGUF"
+                            : "Optional path to mtp-*.gguf"
+                        }
+                        value={config.mtpSidecarPath ?? ""}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            mtpSidecarPath: e.target.value.trim() || null,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 placeholder-slate-500"
+                      />
+                    </div>
+
+                    <div className="col-span-2 flex flex-wrap gap-4 pt-1">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={config.jinja}
+                          onChange={(e) => setConfig({ ...config, jinja: e.target.checked })}
+                          className="h-3.5 w-3.5 rounded accent-amber-400"
+                        />
+                        <span>Jinja Templates (--jinja)</span>
+                      </label>
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          disabled={!config.mtpEnabled}
+                          checked={config.mtpBackendSampling}
+                          onChange={(e) =>
+                            setConfig({ ...config, mtpBackendSampling: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 rounded accent-amber-400 disabled:opacity-40"
+                        />
+                        <span className={!config.mtpEnabled ? "opacity-40" : ""}>
+                          Backend MTP Sampling
+                        </span>
+                      </label>
+                    </div>
+
+                    <div className="col-span-2">
+                      <label className="mb-1 block text-slate-400">
+                        Extra CLI Args (space-separated)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="e.g. --no-warmup --seed 42"
+                        value={(config.extraArgs ?? []).join(" ")}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            extraArgs: e.target.value
+                              .split(/\s+/)
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 placeholder-slate-500"
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Command Preview & Live Logs */}
+              <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-300">
+                    Generated llama-server CLI Arguments
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowLogs((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs text-cyan-400 hover:text-cyan-300"
+                  >
+                    <Terminal className="h-3.5 w-3.5" />
+                    {showLogs ? "Hide Server Logs" : `Show Server Logs (${logs.length})`}
+                  </button>
+                </div>
+                <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-[#080a0f] p-2.5 font-mono text-[11px] text-slate-300">
+                  {previewCommand(config)}
+                </pre>
+
+                {showLogs && (
+                  <div className="mt-3 max-h-56 overflow-y-auto rounded-lg border border-slate-800 bg-[#05070b] p-2.5 font-mono text-[11px]">
+                    {logs.length === 0 ? (
+                      <div className="text-slate-500">No server output yet.</div>
+                    ) : (
+                      logs.slice(-150).map((l) => (
+                        <div
+                          key={l.id}
+                          className={
+                            l.stream === "system"
+                              ? "text-cyan-300"
+                              : l.stream === "stderr"
+                              ? "text-slate-300"
+                              : "text-slate-200"
+                          }
+                        >
+                          <span className="mr-2 text-slate-600">
+                            {new Date(l.timestamp).toLocaleTimeString([], { hour12: false })}
+                          </span>
+                          {l.line}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Add Folder Modal */}
+      {addDirOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <form
+            onSubmit={handleAddDirectory}
+            className="w-full max-w-md rounded-xl border border-slate-700 bg-[#0e131d] p-5 shadow-2xl"
+          >
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">Add GGUF Model Directory</h3>
+              <button type="button" onClick={() => setAddDirOpen(false)}>
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+            <input
+              type="text"
+              value={newDirInput}
+              onChange={(e) => setNewDirInput(e.target.value)}
+              placeholder="e.g. C:\Users\you\.lmstudio\models"
+              className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-3 py-2 font-mono text-xs text-slate-100"
+            />
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAddDirOpen(false)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded-lg bg-pink-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-pink-500"
+              >
+                Add & Scan
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Download HuggingFace GGUF Modal */}
+      {hfOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-2xl rounded-xl border border-slate-700 bg-[#0e131d] p-5 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-white">Download GGUF from HuggingFace</h3>
+              <button type="button" onClick={() => setHfOpen(false)}>
+                <X className="h-4 w-4 text-slate-400" />
+              </button>
+            </div>
+
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {HF_PRESETS.map((p) => (
+                <button
+                  key={p.repo}
+                  type="button"
+                  onClick={() => setHfRepo(p.repo)}
+                  className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 hover:border-pink-500/40"
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={hfRepo}
+                onChange={(e) => setHfRepo(e.target.value)}
+                placeholder="owner/model-gguf"
+                className="flex-1 rounded-lg border border-slate-700 bg-[#080a0f] px-3 py-2 font-mono text-xs text-slate-100"
+              />
+              <button
+                type="button"
+                disabled={hfLoading}
+                onClick={handleFetchHf}
+                className="rounded-lg bg-slate-800 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-700 disabled:opacity-50"
+              >
+                {hfLoading ? "Listing..." : "List Files"}
+              </button>
+            </div>
+
+            {hfError && <p className="mt-2 text-xs text-rose-400">{hfError}</p>}
+
+            <div className="mt-3 max-h-64 space-y-1.5 overflow-y-auto rounded-lg border border-slate-800 bg-[#080a0f] p-2">
+              {hfFiles.length === 0 ? (
+                <p className="py-6 text-center text-xs text-slate-500">
+                  Enter a HuggingFace repo (e.g. unsloth/Qwen4-...) and click List Files.
+                </p>
+              ) : (
+                hfFiles
+                  .filter((f) => f.isPrimarySplit)
+                  .map((f) => (
+                    <label
+                      key={f.path}
+                      className="flex cursor-pointer items-center justify-between rounded px-2 py-1.5 text-xs hover:bg-slate-900"
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(hfSelected[f.path])}
+                          onChange={(e) =>
+                            setHfSelected((prev) => ({ ...prev, [f.path]: e.target.checked }))
+                          }
+                          className="accent-pink-500"
+                        />
+                        <span className="truncate font-mono text-slate-200">{f.path}</span>
+                        {f.isMtpSidecar && (
+                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">
+                            MTP Sidecar
+                          </span>
+                        )}
+                      </span>
+                      <span className="ml-3 shrink-0 font-mono text-slate-400">
+                        {formatBytes(f.size)}
+                      </span>
+                    </label>
+                  ))
+              )}
+            </div>
+
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setHfOpen(false)}
+                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadHf}
+                disabled={!Object.values(hfSelected).some(Boolean)}
+                className="rounded-lg bg-pink-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-pink-500 disabled:opacity-40"
+              >
+                Download Selected
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
