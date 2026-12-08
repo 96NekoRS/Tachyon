@@ -87,6 +87,9 @@ export class TelemetryCollector {
   private sessionPromptTokens = 0;
   private sessionCompletionTokens = 0;
   private sessionTotalTokens = 0;
+  private sessionCachedTokens = 0;
+  private lastPromptTokens = 0;
+  private maxObservedPromptTokens = 0;
 
   constructor(hostManager: LlamaServerManager) {
     this.hostManager = hostManager;
@@ -130,12 +133,22 @@ export class TelemetryCollector {
     }
   }
 
-  recordGatewayUsage(promptTokens: number, completionTokens: number): void {
+  recordGatewayUsage(
+    promptTokens: number,
+    completionTokens: number,
+    cachedTokens = 0
+  ): void {
     const p = Math.max(0, Math.round(promptTokens));
     const c = Math.max(0, Math.round(completionTokens));
+    const cached = Math.max(0, Math.round(cachedTokens));
     this.sessionPromptTokens += p;
     this.sessionCompletionTokens += c;
     this.sessionTotalTokens += p + c;
+    this.sessionCachedTokens += cached;
+    if (p > 0) {
+      this.lastPromptTokens = p;
+      this.maxObservedPromptTokens = Math.max(this.maxObservedPromptTokens, p);
+    }
   }
 
   start(): void {
@@ -417,6 +430,21 @@ export class TelemetryCollector {
     };
 
     const totals = getTokenTotals();
+    const promCached = prom?.promptTokensCachedTotal ?? 0;
+    const promUncached = prom?.promptTokensTotal ?? 0;
+    const sessionCachedTokens = Math.max(this.sessionCachedTokens, Math.round(promCached));
+    const cacheHitRatePct =
+      promCached + promUncached > 0
+        ? Math.round((promCached / (promCached + promUncached)) * 1000) / 10
+        : totals.promptTokens > 0 && totals.cachedTokens > 0
+        ? Math.round((Math.min(totals.cachedTokens, totals.promptTokens) / totals.promptTokens) * 1000) / 10
+        : null;
+    const maxContextTokensObserved = Math.max(
+      Math.round(prom?.maxSequenceTokens ?? 0),
+      this.maxObservedPromptTokens
+    );
+    const activeContextLimit = hostState.slotNCtx ?? activeConfig?.ctxSize ?? 0;
+
     const sample: TelemetrySample = {
       timestamp: now,
       gpus,
@@ -439,6 +467,14 @@ export class TelemetryCollector {
         lifetimeCompletionTokens: totals.completionTokens,
         lifetimeTotalTokens: totals.totalTokens,
         totalRequests: totals.totalRequests,
+        sessionCachedTokens,
+        lifetimeCachedTokens: totals.cachedTokens,
+        cacheHitRatePct,
+        maxContextTokensObserved,
+        activeContextLimit,
+        lastPromptTokens: this.lastPromptTokens,
+        contextCompressions: totals.contextCompressions,
+        compressedTokensSaved: totals.compressedTokensSaved,
       },
       mtp,
     };

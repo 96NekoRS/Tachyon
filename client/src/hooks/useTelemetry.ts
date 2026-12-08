@@ -35,7 +35,10 @@ const EMPTY_TOTALS: TokenTotals = {
   promptTokens: 0,
   completionTokens: 0,
   totalTokens: 0,
+  cachedTokens: 0,
   totalRequests: 0,
+  contextCompressions: 0,
+  compressedTokensSaved: 0,
   updatedAt: 0,
 };
 

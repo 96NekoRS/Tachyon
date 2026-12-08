@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import type {
   AppSettings,
   BenchmarkCandidateResult,
+  ContextCompressionMode,
   HostLaunchConfig,
   RequestLogEntry,
   ThinkingOutputMode,
@@ -27,6 +28,12 @@ const VALID_THINKING_OUTPUT_MODES = new Set<ThinkingOutputMode>([
   "inline_tags",
 ]);
 
+const VALID_COMPRESSION_MODES = new Set<ContextCompressionMode>([
+  "hybrid",
+  "extractive",
+  "off",
+]);
+
 function normalizeThinkingOutputMode(
   val: unknown,
   fallback: ThinkingOutputMode = "both"
@@ -34,6 +41,32 @@ function normalizeThinkingOutputMode(
   return typeof val === "string" && VALID_THINKING_OUTPUT_MODES.has(val as ThinkingOutputMode)
     ? (val as ThinkingOutputMode)
     : fallback;
+}
+
+function normalizeCompressionMode(
+  val: unknown,
+  fallback: ContextCompressionMode = "hybrid"
+): ContextCompressionMode {
+  return typeof val === "string" && VALID_COMPRESSION_MODES.has(val as ContextCompressionMode)
+    ? (val as ContextCompressionMode)
+    : fallback;
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== "number" || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(val)));
+}
+
+function ensureColumn(
+  database: Database,
+  table: string,
+  column: string,
+  ddlTypeAndDefault: string
+): void {
+  const cols = database.query(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddlTypeAndDefault}`);
+  }
 }
 
 function defaultSettings(): AppSettings {
@@ -48,6 +81,10 @@ function defaultSettings(): AppSettings {
     autoOptimizeVramMode: "free",
     autoOptimizeHeadroomMiB: 1024,
     thinkingOutputMode: "both",
+    contextCompressionMode: "hybrid",
+    contextTriggerPct: 85,
+    contextTargetPct: 65,
+    contextPreserveRecentMessages: 8,
   };
 }
 
@@ -113,6 +150,14 @@ export function initDatabase(customDataDir?: string): Database {
     )
     .run(Date.now());
 
+  ensureColumn(instance, "token_totals", "cached_tokens", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(instance, "token_totals", "context_compressions", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(instance, "token_totals", "compressed_tokens_saved", "INTEGER NOT NULL DEFAULT 0");
+
+  ensureColumn(instance, "request_logs", "cached_tokens", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(instance, "request_logs", "context_compressed", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(instance, "request_logs", "compressed_tokens_saved", "INTEGER NOT NULL DEFAULT 0");
+
   db = instance;
   currentDbPath = targetPath;
   return db;
@@ -155,6 +200,26 @@ export function getSettings(): AppSettings {
           parsed.thinkingOutputMode,
           defaults.thinkingOutputMode
         ),
+        contextCompressionMode: normalizeCompressionMode(
+          parsed.contextCompressionMode,
+          defaults.contextCompressionMode
+        ),
+        contextTriggerPct: clampInt(parsed.contextTriggerPct, 50, 95, defaults.contextTriggerPct),
+        contextTargetPct: clampInt(
+          parsed.contextTargetPct,
+          35,
+          Math.min(
+            85,
+            clampInt(parsed.contextTriggerPct, 50, 95, defaults.contextTriggerPct) - 5
+          ),
+          defaults.contextTargetPct
+        ),
+        contextPreserveRecentMessages: clampInt(
+          parsed.contextPreserveRecentMessages,
+          2,
+          30,
+          defaults.contextPreserveRecentMessages
+        ),
       };
     } catch {
       merged = defaults;
@@ -191,6 +256,32 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
       patch.thinkingOutputMode !== undefined
         ? normalizeThinkingOutputMode(patch.thinkingOutputMode, current.thinkingOutputMode)
         : current.thinkingOutputMode,
+    contextCompressionMode:
+      patch.contextCompressionMode !== undefined
+        ? normalizeCompressionMode(patch.contextCompressionMode, current.contextCompressionMode)
+        : current.contextCompressionMode,
+    contextTriggerPct:
+      patch.contextTriggerPct !== undefined
+        ? clampInt(patch.contextTriggerPct, 50, 95, current.contextTriggerPct)
+        : current.contextTriggerPct,
+    contextTargetPct: (() => {
+      const trig =
+        patch.contextTriggerPct !== undefined
+          ? clampInt(patch.contextTriggerPct, 50, 95, current.contextTriggerPct)
+          : current.contextTriggerPct;
+      const rawTarget =
+        patch.contextTargetPct !== undefined ? patch.contextTargetPct : current.contextTargetPct;
+      return clampInt(rawTarget, 35, Math.min(85, trig - 5), Math.min(current.contextTargetPct, trig - 5));
+    })(),
+    contextPreserveRecentMessages:
+      patch.contextPreserveRecentMessages !== undefined
+        ? clampInt(
+            patch.contextPreserveRecentMessages,
+            2,
+            30,
+            current.contextPreserveRecentMessages
+          )
+        : current.contextPreserveRecentMessages,
   };
   if (next.modelDirs.length === 0) {
     next.modelDirs = [getDefaultModelsDir()];
@@ -212,6 +303,9 @@ export function recordRequestUsage(entry: {
   promptTokens: number;
   completionTokens: number;
   totalTokens?: number;
+  cachedTokens?: number;
+  contextCompressed?: boolean;
+  compressedTokensSaved?: number;
   durationMs: number;
   ttftMs: number | null;
   tokensPerSec: number | null;
@@ -226,6 +320,9 @@ export function recordRequestUsage(entry: {
     promptTokens + completionTokens,
     Math.round(entry.totalTokens ?? promptTokens + completionTokens)
   );
+  const cachedTokens = Math.max(0, Math.round(entry.cachedTokens ?? 0));
+  const contextCompressed = entry.contextCompressed ? 1 : 0;
+  const compressedTokensSaved = Math.max(0, Math.round(entry.compressedTokensSaved ?? 0));
 
   const tx = database.transaction(() => {
     database
@@ -234,17 +331,28 @@ export function recordRequestUsage(entry: {
          SET prompt_tokens = prompt_tokens + ?,
              completion_tokens = completion_tokens + ?,
              total_tokens = total_tokens + ?,
+             cached_tokens = cached_tokens + ?,
+             context_compressions = context_compressions + ?,
+             compressed_tokens_saved = compressed_tokens_saved + ?,
              total_requests = total_requests + 1,
              updated_at = ?
          WHERE id = 1`
       )
-      .run(promptTokens, completionTokens, totalTokens, ts);
+      .run(
+        promptTokens,
+        completionTokens,
+        totalTokens,
+        cachedTokens,
+        contextCompressed,
+        compressedTokensSaved,
+        ts
+      );
 
     database
       .query(
         `INSERT INTO request_logs
-         (timestamp, endpoint, model, prompt_tokens, completion_tokens, total_tokens, duration_ms, ttft_ms, tokens_per_sec, stream, status)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (timestamp, endpoint, model, prompt_tokens, completion_tokens, total_tokens, cached_tokens, context_compressed, compressed_tokens_saved, duration_ms, ttft_ms, tokens_per_sec, stream, status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         ts,
@@ -253,6 +361,9 @@ export function recordRequestUsage(entry: {
         promptTokens,
         completionTokens,
         totalTokens,
+        cachedTokens,
+        contextCompressed,
+        compressedTokensSaved,
         Math.round(entry.durationMs * 10) / 10,
         entry.ttftMs !== null ? Math.round(entry.ttftMs * 10) / 10 : null,
         entry.tokensPerSec !== null ? Math.round(entry.tokensPerSec * 100) / 100 : null,
@@ -276,13 +387,16 @@ export function getTokenTotals(): TokenTotals {
   const database = getDb();
   const row = database
     .query(
-      "SELECT prompt_tokens, completion_tokens, total_tokens, total_requests, updated_at FROM token_totals WHERE id = 1"
+      "SELECT prompt_tokens, completion_tokens, total_tokens, cached_tokens, total_requests, context_compressions, compressed_tokens_saved, updated_at FROM token_totals WHERE id = 1"
     )
     .get() as {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
+    cached_tokens: number;
     total_requests: number;
+    context_compressions: number;
+    compressed_tokens_saved: number;
     updated_at: number;
   } | null;
 
@@ -290,7 +404,10 @@ export function getTokenTotals(): TokenTotals {
     promptTokens: row?.prompt_tokens ?? 0,
     completionTokens: row?.completion_tokens ?? 0,
     totalTokens: row?.total_tokens ?? 0,
+    cachedTokens: row?.cached_tokens ?? 0,
     totalRequests: row?.total_requests ?? 0,
+    contextCompressions: row?.context_compressions ?? 0,
+    compressedTokensSaved: row?.compressed_tokens_saved ?? 0,
     updatedAt: row?.updated_at ?? 0,
   };
 }
@@ -299,7 +416,7 @@ export function getRecentRequests(limit = 50): RequestLogEntry[] {
   const database = getDb();
   const rows = database
     .query(
-      `SELECT id, timestamp, endpoint, model, prompt_tokens, completion_tokens, total_tokens, duration_ms, ttft_ms, tokens_per_sec, stream, status
+      `SELECT id, timestamp, endpoint, model, prompt_tokens, completion_tokens, total_tokens, cached_tokens, context_compressed, compressed_tokens_saved, duration_ms, ttft_ms, tokens_per_sec, stream, status
        FROM request_logs
        ORDER BY id DESC
        LIMIT ?`
@@ -312,6 +429,9 @@ export function getRecentRequests(limit = 50): RequestLogEntry[] {
     prompt_tokens: number;
     completion_tokens: number;
     total_tokens: number;
+    cached_tokens: number;
+    context_compressed: number;
+    compressed_tokens_saved: number;
     duration_ms: number;
     ttft_ms: number | null;
     tokens_per_sec: number | null;
@@ -327,6 +447,9 @@ export function getRecentRequests(limit = 50): RequestLogEntry[] {
     promptTokens: r.prompt_tokens,
     completionTokens: r.completion_tokens,
     totalTokens: r.total_tokens,
+    cachedTokens: r.cached_tokens ?? 0,
+    contextCompressed: (r.context_compressed ?? 0) === 1,
+    compressedTokensSaved: r.compressed_tokens_saved ?? 0,
     durationMs: r.duration_ms,
     ttftMs: r.ttft_ms,
     tokensPerSec: r.tokens_per_sec,
@@ -412,6 +535,26 @@ export function getModelProfile(modelPath: string): {
             ? parsedConfig.reasoningBudget
             : -1,
         reasoningPreserve: parsedConfig.reasoningPreserve ?? true,
+        cachePrompt: parsedConfig.cachePrompt ?? true,
+        cacheRamMiB:
+          typeof parsedConfig.cacheRamMiB === "number" &&
+          Number.isFinite(parsedConfig.cacheRamMiB)
+            ? parsedConfig.cacheRamMiB
+            : 8192,
+        cacheReuse:
+          typeof parsedConfig.cacheReuse === "number" && Number.isFinite(parsedConfig.cacheReuse)
+            ? Math.max(0, parsedConfig.cacheReuse)
+            : 0,
+        ctxCheckpoints:
+          typeof parsedConfig.ctxCheckpoints === "number" &&
+          Number.isFinite(parsedConfig.ctxCheckpoints)
+            ? Math.max(0, parsedConfig.ctxCheckpoints)
+            : 64,
+        checkpointMinStep:
+          typeof parsedConfig.checkpointMinStep === "number" &&
+          Number.isFinite(parsedConfig.checkpointMinStep)
+            ? Math.max(0, parsedConfig.checkpointMinStep)
+            : 2048,
         pleNgramPath: parsedConfig.pleNgramPath ?? null,
         pleOffloadToCpu: parsedConfig.pleOffloadToCpu ?? false,
         lazyMode: parsedConfig.lazyMode ?? "auto",

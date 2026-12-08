@@ -292,6 +292,85 @@ export function MonitorView({
         </div>
       </div>
 
+      {/* Prompt Token Cache & Context Compression Strip */}
+      <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+        <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-400">Prompt Token Cache</span>
+            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300 tabular-nums">
+              {llm?.cacheHitRatePct !== null && llm?.cacheHitRatePct !== undefined
+                ? `${llm.cacheHitRatePct.toFixed(1)}% hit`
+                : "Warming up"}
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+            <span className="font-mono text-xl font-bold text-white">
+              {formatInt(llm?.sessionCachedTokens ?? 0)}
+            </span>
+            <span className="text-xs text-slate-400">cached tok (session)</span>
+          </div>
+          <div className="mt-2 flex justify-between text-[11px] text-slate-400 tabular-nums">
+            <span>Lifetime: {formatInt(llm?.lifetimeCachedTokens ?? totals.cachedTokens)} tok</span>
+            <span>Reuse: llama KV cache</span>
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-400">Active Context Fill</span>
+            <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+              {llm && llm.activeContextLimit > 0
+                ? `${Math.min(100, (llm.lastPromptTokens / llm.activeContextLimit) * 100).toFixed(1)}%`
+                : "—"}
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+            <span className="font-mono text-xl font-bold text-white">
+              {formatInt(llm?.lastPromptTokens ?? 0)}
+            </span>
+            <span className="text-xs text-slate-400">
+              / {llm?.activeContextLimit ? formatInt(llm.activeContextLimit) : "—"} tok
+            </span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full rounded-full bg-pink-500 transition-all"
+              style={{
+                width: `${
+                  llm && llm.activeContextLimit > 0
+                    ? Math.min(100, (llm.lastPromptTokens / llm.activeContextLimit) * 100)
+                    : 0
+                }%`,
+              }}
+            />
+          </div>
+          <div className="mt-1.5 text-[11px] text-slate-400 tabular-nums">
+            Peak observed: {formatInt(llm?.maxContextTokensObserved ?? 0)} tok
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium text-slate-400">Loss-Minimal Compression</span>
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300 tabular-nums">
+              Auto Guard
+            </span>
+          </div>
+          <div className="mt-2 flex items-baseline gap-2 tabular-nums">
+            <span className="font-mono text-xl font-bold text-white">
+              {formatInt(llm?.contextCompressions ?? totals.contextCompressions)}
+            </span>
+            <span className="text-xs text-slate-400">compactions</span>
+          </div>
+          <div className="mt-2 text-[11px] text-slate-400 tabular-nums">
+            Tokens saved:{" "}
+            <span className="font-mono text-emerald-300">
+              {formatInt(llm?.compressedTokensSaved ?? totals.compressedTokensSaved)} tok
+            </span>
+          </div>
+        </div>
+      </div>
+
       {/* Synchronized Charts */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
         <TimeSeriesChart
@@ -462,6 +541,7 @@ export function MonitorView({
                   <th className="py-2 pr-3">Endpoint</th>
                   <th className="py-2 pr-3">Model</th>
                   <th className="py-2 pr-3 text-right">Prompt</th>
+                  <th className="py-2 pr-3 text-right">Cached</th>
                   <th className="py-2 pr-3 text-right">Output</th>
                   <th className="py-2 pr-3 text-right">Total</th>
                   <th className="py-2 pr-3 text-right">TTFT</th>
@@ -476,9 +556,28 @@ export function MonitorView({
                       {new Date(r.timestamp).toLocaleTimeString([], { hour12: false })}
                     </td>
                     <td className="py-2 pr-3 font-mono text-slate-300">{r.endpoint}</td>
-                    <td className="max-w-[180px] truncate py-2 pr-3 text-slate-200">{r.model}</td>
+                    <td className="max-w-[180px] truncate py-2 pr-3 text-slate-200">
+                      <span>{r.model}</span>
+                      {r.contextCompressed && (
+                        <span
+                          title={`Context compressed: saved ${formatInt(r.compressedTokensSaved)} tokens`}
+                          className="ml-1.5 rounded bg-amber-500/15 px-1 py-0.5 font-mono text-[10px] text-amber-300"
+                        >
+                          -{formatInt(r.compressedTokensSaved)}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-2 pr-3 text-right font-mono text-slate-300">
                       {formatInt(r.promptTokens)}
+                    </td>
+                    <td className="py-2 pr-3 text-right font-mono text-emerald-300">
+                      {r.cachedTokens > 0
+                        ? `${formatInt(r.cachedTokens)}${
+                            r.promptTokens > 0
+                              ? ` (${Math.round((r.cachedTokens / r.promptTokens) * 100)}%)`
+                              : ""
+                          }`
+                        : "—"}
                     </td>
                     <td className="py-2 pr-3 text-right font-mono text-slate-300">
                       {formatInt(r.completionTokens)}

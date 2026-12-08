@@ -47,6 +47,11 @@ function baseConfig(overrides: Partial<HostLaunchConfig> = {}): HostLaunchConfig
     reasoningEffort: "default",
     reasoningBudget: -1,
     reasoningPreserve: true,
+    cachePrompt: true,
+    cacheRamMiB: 8192,
+    cacheReuse: 0,
+    ctxCheckpoints: 64,
+    checkpointMinStep: 2048,
     pleNgramPath: null,
     pleOffloadToCpu: false,
     lazyMode: "auto",
@@ -74,6 +79,10 @@ describe("llama-server CLI flag generator", () => {
     expect(args).not.toContain("--reasoning-effort");
     expect(args).not.toContain("--reasoning-budget");
     expect(args).not.toContain("--no-reasoning-preserve");
+    expect(args).toContain("--cache-prompt");
+    expect(joined).toContain("--cache-ram 8192");
+    expect(joined).toContain("--ctx-checkpoints 64");
+    expect(joined).toContain("--checkpoint-min-step 2048");
 
     // Must never emit embedded sidecar path when mtpSidecarPath is null
     expect(args).not.toContain("--spec-draft-model");
@@ -159,6 +168,57 @@ describe("llama-server CLI flag generator", () => {
     );
     expect(argsNone[argsNone.indexOf("--reasoning") + 1]).toBe("off");
     expect(argsNone[argsNone.indexOf("--reasoning-format") + 1]).toBe("none");
+
+    // Dense non-recurrent model emits --cache-reuse while hybrid recurrent suppresses it
+    const denseArgs = buildLlamaServerArgs(
+      baseConfig({ cachePrompt: true, cacheReuse: 256, cacheRamMiB: 4096 }),
+      {
+        id: "dense",
+        name: "Dense",
+        path: "C:\\models\\dense.gguf",
+        directory: "C:\\models",
+        architecture: "llama",
+        isQwen4: false,
+        quantType: "Q4_K_M",
+        fileSizeBytes: 5e9,
+        shardCount: 1,
+        blockCount: 32,
+        contextLength: 32768,
+        embeddingLength: 4096,
+        headCount: 32,
+        headCountKv: 8,
+        headDimK: 128,
+        headDimV: 128,
+        recurrentLayerCount: 0,
+        fullAttentionLayerCount: 32,
+        isMoe: false,
+        expertCount: 0,
+        expertUsedCount: 0,
+        mtpEmbedded: false,
+        nextnPredictLayers: 0,
+        mtpTensorCount: 0,
+        mtpSizeBytes: 0,
+        perLayerAvgBytes: 1e8,
+        moeExpertLayerBytes: 0,
+        nonLayerBytes: 1e8,
+        isSidecarMtpFile: false,
+        sidecarMtpPaths: [],
+        usesPleNgram: false,
+        pleEmbedded: false,
+        pleNgramSize: 0,
+        pleSizeBytes: 0,
+        isPleNgramFile: false,
+        pleNgramPaths: [],
+        modifiedAt: Date.now(),
+      }
+    );
+    expect(denseArgs[denseArgs.indexOf("--cache-reuse") + 1]).toBe("256");
+
+    const disabledCacheArgs = buildLlamaServerArgs(
+      baseConfig({ cachePrompt: false, cacheReuse: 256 })
+    );
+    expect(disabledCacheArgs).toContain("--no-cache-prompt");
+    expect(disabledCacheArgs).not.toContain("--cache-reuse");
   });
 
   test("auto-falls back to modelInfo.pleNgramPaths[0] when usesPleNgram && !pleEmbedded even if config.pleNgramPath is null", () => {

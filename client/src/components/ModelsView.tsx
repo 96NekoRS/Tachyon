@@ -23,6 +23,7 @@ import {
 import type {
   AppSettings,
   BenchmarkStatus,
+  ContextCompressionMode,
   DownloadProgress,
   GgufModelInfo,
   HostLaunchConfig,
@@ -47,7 +48,10 @@ const HF_PRESETS = [
   { label: "Bartowski GGUF Releases", repo: "bartowski" },
 ];
 
-function previewCommand(cfg: HostLaunchConfig | null): string {
+function previewCommand(
+  cfg: HostLaunchConfig | null,
+  model?: GgufModelInfo | null
+): string {
   if (!cfg) return "";
   const parts = [
     "llama-server",
@@ -100,6 +104,32 @@ function previewCommand(cfg: HostLaunchConfig | null): string {
   }
   if (cfg.reasoningPreserve === false) {
     parts.push("--no-reasoning-preserve");
+  }
+  parts.push(cfg.cachePrompt === false ? "--no-cache-prompt" : "--cache-prompt");
+  if (typeof cfg.cacheRamMiB === "number" && Number.isFinite(cfg.cacheRamMiB)) {
+    parts.push(`--cache-ram ${Math.round(cfg.cacheRamMiB)}`);
+  }
+  if (
+    typeof cfg.ctxCheckpoints === "number" &&
+    Number.isFinite(cfg.ctxCheckpoints) &&
+    cfg.ctxCheckpoints >= 0
+  ) {
+    parts.push(`--ctx-checkpoints ${Math.round(cfg.ctxCheckpoints)}`);
+  }
+  if (
+    typeof cfg.checkpointMinStep === "number" &&
+    Number.isFinite(cfg.checkpointMinStep) &&
+    cfg.checkpointMinStep >= 0
+  ) {
+    parts.push(`--checkpoint-min-step ${Math.round(cfg.checkpointMinStep)}`);
+  }
+  if (
+    cfg.cachePrompt !== false &&
+    typeof cfg.cacheReuse === "number" &&
+    cfg.cacheReuse > 0 &&
+    !(model && model.recurrentLayerCount > 0)
+  ) {
+    parts.push(`--cache-reuse ${Math.round(cfg.cacheReuse)}`);
   }
   if (cfg.mtpEnabled) {
     parts.push("--spec-type draft-mtp");
@@ -860,6 +890,36 @@ export function ModelsView({
                   <div className="flex flex-wrap items-center gap-2">
                     <label
                       className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300"
+                      title="Automatic minimal-loss context compression when approaching context limit"
+                    >
+                      <span className="text-slate-400">Compress:</span>
+                      <select
+                        value={settings?.contextCompressionMode ?? "hybrid"}
+                        onChange={async (e) => {
+                          const contextCompressionMode = e.target.value as ContextCompressionMode;
+                          try {
+                            await api.updateSettings({ contextCompressionMode });
+                            await onRefreshAll();
+                          } catch (err) {
+                            setErrorMsg((err as Error).message);
+                          }
+                        }}
+                        className="bg-transparent font-mono text-[11px] text-emerald-300 focus:outline-none"
+                      >
+                        <option value="hybrid" className="bg-[#0e131d] text-slate-100">
+                          hybrid (LLM + extractive)
+                        </option>
+                        <option value="extractive" className="bg-[#0e131d] text-slate-100">
+                          extractive (zero-latency)
+                        </option>
+                        <option value="off" className="bg-[#0e131d] text-slate-100">
+                          off
+                        </option>
+                      </select>
+                    </label>
+
+                    <label
+                      className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-300"
                       title="OpenAI API thinking output mode (applies live on gateway without restart)"
                     >
                       <span className="text-slate-400">Thinking Out:</span>
@@ -1404,6 +1464,101 @@ export function ModelsView({
                       </div>
                     </div>
 
+                    <div>
+                      <label className="mb-1 block text-slate-400">
+                        Prompt Cache RAM (--cache-ram MiB)
+                      </label>
+                      <input
+                        type="number"
+                        min={-1}
+                        step={512}
+                        value={config.cacheRamMiB ?? 8192}
+                        onChange={(e) => {
+                          const v = Number.parseInt(e.target.value, 10);
+                          setConfig({
+                            ...config,
+                            cacheRamMiB: Number.isFinite(v) ? Math.max(-1, v) : 8192,
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">
+                        Checkpoints / Min Step
+                      </label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={256}
+                          title="--ctx-checkpoints"
+                          value={config.ctxCheckpoints ?? 64}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              ctxCheckpoints: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          step={512}
+                          title="--checkpoint-min-step"
+                          value={config.checkpointMinStep ?? 2048}
+                          onChange={(e) =>
+                            setConfig({
+                              ...config,
+                              checkpointMinStep: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className="w-1/2 rounded-lg border border-slate-700 bg-[#080a0f] px-2 py-1.5 font-mono text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block text-slate-400">
+                        KV Reuse Chunk (--cache-reuse)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step={64}
+                        disabled={selectedModel.recurrentLayerCount > 0}
+                        title={
+                          selectedModel.recurrentLayerCount > 0
+                            ? "Disabled on hybrid recurrent models (requires prefix checkpoints instead)"
+                            : "Minimum chunk size for KV shifting reuse"
+                        }
+                        value={selectedModel.recurrentLayerCount > 0 ? 0 : config.cacheReuse ?? 0}
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            cacheReuse: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 disabled:opacity-40"
+                      />
+                    </div>
+
+                    <div className="flex items-end pb-1">
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={config.cachePrompt ?? true}
+                          onChange={(e) =>
+                            setConfig({ ...config, cachePrompt: e.target.checked })
+                          }
+                          className="h-3.5 w-3.5 rounded accent-emerald-400"
+                        />
+                        <span>Prompt Cache (--cache-prompt)</span>
+                      </label>
+                    </div>
+
                     <div className="col-span-2 flex flex-wrap gap-4 pt-1">
                       <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
                         <input
@@ -1785,7 +1940,7 @@ export function ModelsView({
                   </button>
                 </div>
                 <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-[#080a0f] p-2.5 font-mono text-[11px] text-slate-300">
-                  {previewCommand(config)}
+                  {previewCommand(config, selectedModel)}
                 </pre>
 
                 {showLogs && (

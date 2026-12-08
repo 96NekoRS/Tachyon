@@ -55,6 +55,14 @@ export interface LlmThroughputTelemetry {
   lifetimeCompletionTokens: number;
   lifetimeTotalTokens: number;
   totalRequests: number;
+  sessionCachedTokens: number;
+  lifetimeCachedTokens: number;
+  cacheHitRatePct: number | null;
+  maxContextTokensObserved: number;
+  activeContextLimit: number;
+  lastPromptTokens: number;
+  contextCompressions: number;
+  compressedTokensSaved: number;
 }
 
 export interface MtpTelemetry {
@@ -87,6 +95,9 @@ export interface RequestLogEntry {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedTokens: number;
+  contextCompressed: boolean;
+  compressedTokensSaved: number;
   durationMs: number;
   ttftMs: number | null;
   tokensPerSec: number | null;
@@ -98,7 +109,10 @@ export interface TokenTotals {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cachedTokens: number;
   totalRequests: number;
+  contextCompressions: number;
+  compressedTokensSaved: number;
   updatedAt: number;
 }
 
@@ -244,6 +258,7 @@ export type ThinkingOutputMode =
   | "reasoning_content"
   | "reasoning"
   | "inline_tags";
+export type ContextCompressionMode = "hybrid" | "extractive" | "off";
 
 export interface HostLaunchConfig {
   modelPath: string;
@@ -279,6 +294,11 @@ export interface HostLaunchConfig {
   reasoningEffort: ReasoningEffortLevel;
   reasoningBudget: number;
   reasoningPreserve: boolean;
+  cachePrompt: boolean;
+  cacheRamMiB: number;
+  cacheReuse: number;
+  ctxCheckpoints: number;
+  checkpointMinStep: number;
   pleNgramPath: string | null;
   pleOffloadToCpu: boolean;
   lazyMode: LazyMode;
@@ -370,6 +390,7 @@ export interface HostProcessState {
     reasoningEffortLevels?: string[];
     reasoningEffortRejected?: string[];
   } | null;
+  slotNCtx?: number | null;
 }
 
 export interface ServerLogEntry {
@@ -390,6 +411,10 @@ export interface AppSettings {
   autoOptimizeVramMode: VramBudgetMode;
   autoOptimizeHeadroomMiB: number;
   thinkingOutputMode: ThinkingOutputMode;
+  contextCompressionMode: ContextCompressionMode;
+  contextTriggerPct: number;
+  contextTargetPct: number;
+  contextPreserveRecentMessages: number;
 }
 
 export interface HostStatusResponse {

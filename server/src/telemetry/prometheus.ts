@@ -1,8 +1,10 @@
 export interface ParsedPrometheusMetrics {
   promptTokensTotal: number;
+  promptTokensCachedTotal: number;
   promptSecondsTotal: number;
   tokensPredictedTotal: number;
   tokensPredictedSecondsTotal: number;
+  maxSequenceTokens: number;
   requestsProcessing: number;
   requestsDeferred: number;
   specDraftTokensTotal: number;
@@ -14,9 +16,11 @@ export interface ParsedPrometheusMetrics {
 export function parsePrometheusMetrics(text: string): ParsedPrometheusMetrics {
   const out: ParsedPrometheusMetrics = {
     promptTokensTotal: 0,
+    promptTokensCachedTotal: 0,
     promptSecondsTotal: 0,
     tokensPredictedTotal: 0,
     tokensPredictedSecondsTotal: 0,
+    maxSequenceTokens: 0,
     requestsProcessing: 0,
     requestsDeferred: 0,
     specDraftTokensTotal: 0,
@@ -41,6 +45,12 @@ export function parsePrometheusMetrics(text: string): ParsedPrometheusMetrics {
     switch (metric) {
       case "prompt_tokens_total":
         out.promptTokensTotal = val;
+        break;
+      case "prompt_tokens_cached_total":
+        out.promptTokensCachedTotal = val;
+        break;
+      case "n_tokens_max":
+        out.maxSequenceTokens = val;
         break;
       case "prompt_seconds_total":
         out.promptSecondsTotal = val;

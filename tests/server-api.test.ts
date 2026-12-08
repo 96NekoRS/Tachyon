@@ -21,6 +21,8 @@ import { createAppServer, type AppServerInstance } from "../server/src/index.ts"
 
 let mockUpstream: ReturnType<typeof Bun.serve> | null = null;
 let lastUpstreamChatBody: Record<string, unknown> | null = null;
+let mockSlotNCtx = 4096;
+let overflowAttempts = 0;
 let appServer: AppServerInstance | null = null;
 let tempRoot = "";
 let modelFilePath = "";
@@ -95,6 +97,11 @@ beforeAll(() => {
       if (url.pathname === "/health") {
         return Response.json({ status: "ok" });
       }
+      if (url.pathname === "/props") {
+        return Response.json({
+          default_generation_settings: { n_ctx: mockSlotNCtx },
+        });
+      }
       if (url.pathname === "/metrics") {
         return new Response(
           "llamacpp:prompt_tokens_total 10\nllamacpp:tokens_predicted_total 20\n",
@@ -109,6 +116,45 @@ beforeAll(() => {
         } & Record<string, unknown>;
         lastUpstreamChatBody = body;
         const wantsThinking = JSON.stringify(body.messages ?? []).includes("__THINK__");
+        const wantsCached = JSON.stringify(body.messages ?? []).includes("__CACHED__");
+        const wantsOverflow = JSON.stringify(body.messages ?? []).includes("__OVERFLOW__");
+
+        if (wantsOverflow) {
+          const msgLen = JSON.stringify(body.messages ?? []).length;
+          if (msgLen > 900 && overflowAttempts === 0) {
+            overflowAttempts += 1;
+            return Response.json(
+              {
+                error: {
+                  type: "exceed_context_size_error",
+                  message: "request (3200 tokens) exceeds the available context size (2048 tokens), try increasing it",
+                  n_prompt_tokens: 3200,
+                  n_ctx: 2048,
+                },
+              },
+              { status: 400 }
+            );
+          }
+          return Response.json({
+            id: "chatcmpl-recovered",
+            object: "chat.completion",
+            model: body.model ?? "Qwen4-Test-Q4_K_M",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "Recovered cleanly!" },
+                finish_reason: "stop",
+              },
+            ],
+            usage: {
+              prompt_tokens: 512,
+              completion_tokens: 12,
+              total_tokens: 524,
+              prompt_tokens_details: { cached_tokens: 400 },
+            },
+            timings: { predicted_per_second: 145.0, prompt_n: 512, predicted_n: 12, cache_n: 400 },
+          });
+        }
 
         if (body.stream) {
           const enc = new TextEncoder();
@@ -125,6 +171,20 @@ beforeAll(() => {
                       choices: [],
                       usage: { prompt_tokens: 15, completion_tokens: 10, total_tokens: 25 },
                       timings: { predicted_per_second: 150, prompt_n: 15, predicted_n: 10 },
+                    },
+                  ]
+                : wantsCached
+                ? [
+                    { choices: [{ delta: { content: "Cached Stream" } }] },
+                    {
+                      choices: [],
+                      usage: {
+                        prompt_tokens: 210,
+                        completion_tokens: 6,
+                        total_tokens: 216,
+                        prompt_tokens_details: { cached_tokens: 185 },
+                      },
+                      timings: { predicted_per_second: 160, prompt_n: 210, predicted_n: 6, cache_n: 185 },
                     },
                   ]
                 : [
@@ -166,6 +226,22 @@ beforeAll(() => {
             ],
             usage: { prompt_tokens: 14, completion_tokens: 9, total_tokens: 23 },
             timings: { predicted_per_second: 135.0 },
+          });
+        }
+
+        if (wantsCached) {
+          return Response.json({
+            id: "chatcmpl-cached",
+            object: "chat.completion",
+            model: body.model ?? "Qwen4-Test-Q4_K_M",
+            choices: [{ index: 0, message: { role: "assistant", content: "Cached OK" }, finish_reason: "stop" }],
+            usage: {
+              prompt_tokens: 200,
+              completion_tokens: 5,
+              total_tokens: 205,
+              prompt_tokens_details: { cached_tokens: 180 },
+            },
+            timings: { predicted_per_second: 155.0, prompt_n: 200, predicted_n: 5, cache_n: 180 },
           });
         }
 
@@ -767,5 +843,124 @@ describe("llama-host OpenAI API & Control Plane", () => {
     expect(v1Single.status).toBe(200);
     const singleJson = (await v1Single.json()) as { id: string };
     expect(singleJson.id).toBe("harness-qwen4-alias");
+  });
+
+  test("reports cached prompt tokens from usage/timings and auto-sets cache_prompt: true", async () => {
+    const beforeHist = (await (await fetch(`${appServer!.url}/api/telemetry/history`)).json()) as TelemetryHistoryResponse;
+    const prevCached = beforeHist.totals.cachedTokens;
+
+    const r1 = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: [{ role: "user", content: "__CACHED__ non-stream" }],
+        stream: false,
+      }),
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.headers.get("X-Llama-Host-Cached-Tokens")).toBe("180");
+    expect(lastUpstreamChatBody?.cache_prompt).toBe(true);
+
+    const r2 = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: [{ role: "user", content: "__CACHED__ stream" }],
+        stream: true,
+      }),
+    });
+    expect(r2.status).toBe(200);
+    await r2.text();
+
+    const afterHist = (await (await fetch(`${appServer!.url}/api/telemetry/history`)).json()) as TelemetryHistoryResponse;
+    expect(afterHist.totals.cachedTokens - prevCached).toBe(365); // 180 + 185
+    expect(afterHist.recentRequests[0].cachedTokens).toBe(185);
+    expect(afterHist.recentRequests[1].cachedTokens).toBe(180);
+  });
+
+  test("proactively compresses long contexts via anchor cache and recovers from HTTP 400 exceed_context_size_error", async () => {
+    await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contextCompressionMode: "extractive",
+        contextTriggerPct: 75,
+        contextTargetPct: 50,
+        contextPreserveRecentMessages: 4,
+      }),
+    });
+
+    // Proactive compression with mockSlotNCtx = 2048
+    mockSlotNCtx = 2048;
+    const longMessages: Array<{ role: string; content: string }> = [
+      { role: "system", content: "You are a systems engineer." },
+    ];
+    for (let i = 0; i < 8; i++) {
+      longMessages.push({
+        role: "user",
+        content: `Turn ${i}: inspect src/worker_${i}.ts with detailed log output ` + "chunk ".repeat(60),
+      });
+      longMessages.push({
+        role: "assistant",
+        content: `Checked src/worker_${i}.ts successfully. ` + "summary ".repeat(45),
+      });
+    }
+
+    const resProactive = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: longMessages,
+        stream: false,
+      }),
+    });
+    expect(resProactive.status).toBe(200);
+    expect(resProactive.headers.get("X-Llama-Host-Context-Compressed")).toBe("true");
+    expect((lastUpstreamChatBody?.messages as unknown[]).length).toBeLessThan(longMessages.length);
+
+    // Reactive overflow recovery when upstream returns HTTP 400 exceed_context_size_error
+    mockSlotNCtx = 65536; // bypass proactive trigger first so upstream returns 400 overflow
+    overflowAttempts = 0;
+    const hugeSinglePrompt = [
+      { role: "system", content: "System." },
+      { role: "user", content: "__OVERFLOW__ " + "word ".repeat(350) },
+      { role: "assistant", content: "Middle step " + "data ".repeat(120) },
+      { role: "user", content: "Now recover cleanly." },
+    ];
+    const resOverflow = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: hugeSinglePrompt,
+        stream: false,
+      }),
+    });
+    expect(resOverflow.status).toBe(200);
+    const overflowJson = (await resOverflow.json()) as {
+      choices: Array<{ message: { content: string } }>;
+    };
+    expect(overflowJson.choices[0].message.content).toBe("Recovered cleanly!");
+    expect(resOverflow.headers.get("X-Llama-Host-Context-Compressed")).toBe("true");
+
+    const hist = (await (await fetch(`${appServer!.url}/api/telemetry/history`)).json()) as TelemetryHistoryResponse;
+    expect(hist.totals.contextCompressions).toBeGreaterThanOrEqual(2);
+    expect(hist.totals.compressedTokensSaved).toBeGreaterThan(0);
+
+    // Restore default settings
+    mockSlotNCtx = 4096;
+    await fetch(`${appServer!.url}/api/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contextCompressionMode: "hybrid",
+        contextTriggerPct: 85,
+        contextTargetPct: 65,
+        contextPreserveRecentMessages: 8,
+      }),
+    });
   });
 });

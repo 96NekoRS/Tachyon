@@ -388,6 +388,14 @@ export function computeOptimalSettings(
     model.isQwen4 ||
     /deepseek|qwen3|qwen4|qwq|r1|think|reason|gemma-?4|gpt-oss/i.test(model.name);
 
+  const isHybridRecurrent = model.recurrentLayerCount > 0;
+  const cachePrompt = true;
+  const cacheRamMiB = Math.min(8192, Math.max(2048, Math.round((freeRamMiB * 0.25) / 512) * 512));
+  // KV shifting (--cache-reuse) is unsupported by hybrid recurrent state layers (llama_memory_can_shift=false)
+  const cacheReuse = isHybridRecurrent ? 0 : 256;
+  const ctxCheckpoints = isHybridRecurrent ? 64 : 32;
+  const checkpointMinStep = isHybridRecurrent ? 2048 : 8192;
+
   const config: HostLaunchConfig = {
     modelPath: model.path,
     modelAlias: model.id,
@@ -422,6 +430,11 @@ export function computeOptimalSettings(
     reasoningEffort: "default",
     reasoningBudget: -1,
     reasoningPreserve: true,
+    cachePrompt,
+    cacheRamMiB,
+    cacheReuse,
+    ctxCheckpoints,
+    checkpointMinStep,
     pleNgramPath: selectedPlePath,
     pleOffloadToCpu,
     lazyMode,
@@ -463,6 +476,11 @@ export function computeOptimalSettings(
       `Hybrid attention detected: ${model.fullAttentionLayerCount} full-attention + ${model.recurrentLayerCount} recurrent layers — KV cache scales only with full-attention layers.`
     );
   }
+  notes.push(
+    `Prompt token caching enabled (--cache-prompt --cache-ram ${cacheRamMiB} --ctx-checkpoints ${ctxCheckpoints} --checkpoint-min-step ${checkpointMinStep}${
+      cacheReuse > 0 ? ` --cache-reuse ${cacheReuse}` : ""
+    }).`
+  );
   if (pleDiskStreamed) {
     const sizeText =
       pleTableMiB > 0 ? `${(pleTableMiB / 1024).toFixed(2)} GB` : "external/embedded";

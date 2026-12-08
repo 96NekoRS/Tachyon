@@ -158,6 +158,29 @@ describe("Analytical auto-optimizer", () => {
     expect(res.config.reasoningEffort).toBe("default");
     expect(res.config.reasoningBudget).toBe(-1);
     expect(res.config.reasoningPreserve).toBe(true);
+    expect(res.config.cachePrompt).toBe(true);
+    expect(res.config.cacheRamMiB).toBeGreaterThanOrEqual(2048);
+    expect(res.config.cacheReuse).toBe(0);
+    expect(res.config.ctxCheckpoints).toBe(64);
+    expect(res.config.checkpointMinStep).toBe(2048);
+
+    // Dense non-recurrent model enables --cache-reuse 256 with standard checkpoints
+    const denseModel: GgufModelInfo = {
+      ...model,
+      name: "Llama-3-8B-Instruct",
+      isQwen4: false,
+      recurrentLayerCount: 0,
+      fullAttentionLayerCount: 37,
+    };
+    const denseRes = computeOptimalSettings(denseModel, hw, {
+      modelPath: denseModel.path,
+      goal: "balanced",
+      vramBudgetMode: "free",
+    });
+    expect(denseRes.config.cachePrompt).toBe(true);
+    expect(denseRes.config.cacheReuse).toBe(256);
+    expect(denseRes.config.ctxCheckpoints).toBe(32);
+    expect(denseRes.config.checkpointMinStep).toBe(8192);
   });
 
   test("engages partial MoE expert CPU offloading for 22GB Qwen4 MoE on 16GB GPU", () => {

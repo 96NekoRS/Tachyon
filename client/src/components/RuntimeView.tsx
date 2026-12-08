@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type {
   AppSettings,
+  ContextCompressionMode,
   CudaEnvironmentInfo,
   DownloadProgress,
   RuntimeStatus,
@@ -41,6 +42,14 @@ export function RuntimeView({
   const [thinkingOutputMode, setThinkingOutputMode] = useState<ThinkingOutputMode>(
     settings?.thinkingOutputMode ?? "both"
   );
+  const [compressionMode, setCompressionMode] = useState<ContextCompressionMode>(
+    settings?.contextCompressionMode ?? "hybrid"
+  );
+  const [triggerPct, setTriggerPct] = useState<number>(settings?.contextTriggerPct ?? 85);
+  const [targetPct, setTargetPct] = useState<number>(settings?.contextTargetPct ?? 65);
+  const [preserveRecentMessages, setPreserveRecentMessages] = useState<number>(
+    settings?.contextPreserveRecentMessages ?? 8
+  );
   const [newDir, setNewDir] = useState("");
   const [newNgramDir, setNewNgramDir] = useState("");
   const [saving, setSaving] = useState(false);
@@ -59,6 +68,10 @@ export function RuntimeView({
       setCustomPath(settings.customLlamaServerPath ?? "");
       setApiKey(settings.apiKey ?? "");
       setThinkingOutputMode(settings.thinkingOutputMode ?? "both");
+      setCompressionMode(settings.contextCompressionMode ?? "hybrid");
+      setTriggerPct(settings.contextTriggerPct ?? 85);
+      setTargetPct(settings.contextTargetPct ?? 65);
+      setPreserveRecentMessages(settings.contextPreserveRecentMessages ?? 8);
     }
   }, [settings]);
 
@@ -482,6 +495,76 @@ export function RuntimeView({
               </p>
             </div>
 
+            <div className="rounded-lg border border-slate-800 bg-[#080a0f] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-slate-200">
+                  Automatic Loss-Minimal Context Compression
+                </span>
+                <span className="text-[11px] text-slate-500">Prefix-cached compaction</span>
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-slate-400">Compression Mode</label>
+                  <select
+                    value={compressionMode}
+                    onChange={(e) => setCompressionMode(e.target.value as ContextCompressionMode)}
+                    className="w-full rounded-lg border border-slate-700 bg-[#0e131d] px-2.5 py-1.5 font-mono text-slate-100"
+                  >
+                    <option value="hybrid">hybrid (LLM summary + extractive)</option>
+                    <option value="extractive">extractive (zero LLM latency)</option>
+                    <option value="off">off</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">
+                    Preserve Recent Messages (2–30)
+                  </label>
+                  <input
+                    type="number"
+                    min={2}
+                    max={30}
+                    value={preserveRecentMessages}
+                    onChange={(e) =>
+                      setPreserveRecentMessages(Math.max(2, Math.min(30, Number(e.target.value) || 8)))
+                    }
+                    className="w-full rounded-lg border border-slate-700 bg-[#0e131d] px-2.5 py-1.5 font-mono text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">
+                    Trigger Threshold ({triggerPct}% of n_ctx)
+                  </label>
+                  <input
+                    type="range"
+                    min={50}
+                    max={95}
+                    value={triggerPct}
+                    onChange={(e) => {
+                      const next = Number(e.target.value);
+                      setTriggerPct(next);
+                      if (targetPct >= next - 5) {
+                        setTargetPct(Math.max(35, next - 10));
+                      }
+                    }}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">
+                    Target After Compression ({targetPct}% of n_ctx)
+                  </label>
+                  <input
+                    type="range"
+                    min={35}
+                    max={Math.min(85, triggerPct - 5)}
+                    value={targetPct}
+                    onChange={(e) => setTargetPct(Number(e.target.value))}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+              </div>
+            </div>
+
             <div className="flex items-center justify-between pt-1">
               <span className="text-emerald-400">{feedback ?? ""}</span>
               <button
@@ -492,6 +575,10 @@ export function RuntimeView({
                     apiKey,
                     customLlamaServerPath: customPath.trim() || null,
                     thinkingOutputMode,
+                    contextCompressionMode: compressionMode,
+                    contextTriggerPct: triggerPct,
+                    contextTargetPct: targetPct,
+                    contextPreserveRecentMessages: preserveRecentMessages,
                   })
                 }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-4 py-2 text-xs font-semibold text-white hover:bg-pink-500 disabled:opacity-50"

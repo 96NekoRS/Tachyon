@@ -4,6 +4,12 @@ import type {
   HostProcessState,
   ThinkingOutputMode,
 } from "../../../shared/types.ts";
+import {
+  compressChatCompletionContext,
+  parseExceedContextError,
+  type ChatMessage,
+  type CompressionResult,
+} from "../context/compressor.ts";
 import { recordRequestUsage } from "../db/database.ts";
 import type { TelemetryCollector } from "../telemetry/collector.ts";
 
@@ -19,6 +25,8 @@ const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization, x-api-key",
+  "Access-Control-Expose-Headers":
+    "X-Llama-Host-Cached-Tokens, X-Llama-Host-Context-Compressed, X-Llama-Host-Context-Original-Tokens, X-Llama-Host-Context-Compressed-Tokens, X-Llama-Host-Context-Stage",
 };
 
 const REASONING_NAME_RE = /deepseek|qwen3|qwen4|qwq|r1|think|reason|gemma-?4|gpt-oss/i;
@@ -242,7 +250,41 @@ export function normalizeChatCompletionRequest(
     }
   }
 
+  // Enable upstream prompt KV caching unless the caller explicitly disabled it
+  if (next.cache_prompt === undefined) {
+    next.cache_prompt = true;
+  }
+
   return next;
+}
+
+async function resolveEffectiveNCtx(
+  hostState: HostProcessState,
+  upstreamBase: string,
+  signal?: AbortSignal
+): Promise<number | null> {
+  if (typeof hostState.slotNCtx === "number" && hostState.slotNCtx > 0) {
+    return hostState.slotNCtx;
+  }
+  if (typeof hostState.activeConfig?.ctxSize === "number" && hostState.activeConfig.ctxSize > 0) {
+    return hostState.activeConfig.ctxSize;
+  }
+  try {
+    const timeoutSig = AbortSignal.timeout(700);
+    const sig =
+      signal && typeof AbortSignal.any === "function"
+        ? AbortSignal.any([timeoutSig, signal])
+        : timeoutSig;
+    const res = await fetch(`${upstreamBase}/props`, { signal: sig });
+    if (!res.ok) return null;
+    const props = (await res.json()) as {
+      default_generation_settings?: { n_ctx?: number };
+    };
+    const nCtx = props?.default_generation_settings?.n_ctx;
+    return typeof nCtx === "number" && Number.isFinite(nCtx) && nCtx > 0 ? Math.round(nCtx) : null;
+  } catch {
+    return null;
+  }
 }
 
 function readReasoningField(obj: Record<string, unknown>): string | null {
@@ -570,13 +612,55 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         : hostState.activeConfig?.modelAlias || hostState.activeModel?.id || "local-model";
 
     let forwardBody = rawBody;
+    let normalizedBody: Record<string, unknown> | null = null;
+    let compressionInfo: CompressionResult | null = null;
+
     if (pathname === "/v1/chat/completions") {
-      const normalized = normalizeChatCompletionRequest(parsedBody, hostState, isStream);
-      forwardBody = JSON.stringify(normalized);
-    } else if (isStream && pathname === "/v1/completions") {
-      const existingOpts = isPlainObject(parsedBody.stream_options) ? parsedBody.stream_options : {};
-      if (existingOpts.include_usage === undefined) {
-        parsedBody.stream_options = { ...existingOpts, include_usage: true };
+      normalizedBody = normalizeChatCompletionRequest(parsedBody, hostState, isStream);
+      const effectiveNCtx = await resolveEffectiveNCtx(hostState, upstreamBase, req.signal);
+      if (
+        settings.contextCompressionMode !== "off" &&
+        Array.isArray(normalizedBody.messages) &&
+        effectiveNCtx
+      ) {
+        compressionInfo = await compressChatCompletionContext({
+          messages: normalizedBody.messages as ChatMessage[],
+          tools: Array.isArray(normalizedBody.tools) ? normalizedBody.tools : undefined,
+          model: requestedModel,
+          nCtx: effectiveNCtx,
+          maxTokens:
+            typeof normalizedBody.max_tokens === "number" ? normalizedBody.max_tokens : undefined,
+          mode: settings.contextCompressionMode,
+          triggerPct: settings.contextTriggerPct,
+          targetPct: settings.contextTargetPct,
+          preserveRecentMessages: settings.contextPreserveRecentMessages,
+          upstreamBase,
+          signal: req.signal,
+          chatTemplateKwargs: normalizedBody.chat_template_kwargs,
+          reasoningEffort: normalizedBody.reasoning_effort,
+        });
+        if (compressionInfo.compressed) {
+          normalizedBody = {
+            ...normalizedBody,
+            messages: compressionInfo.messages,
+          };
+        }
+      }
+      forwardBody = JSON.stringify(normalizedBody);
+    } else if (pathname === "/v1/completions") {
+      let modified = false;
+      if (parsedBody.cache_prompt === undefined) {
+        parsedBody.cache_prompt = true;
+        modified = true;
+      }
+      if (isStream) {
+        const existingOpts = isPlainObject(parsedBody.stream_options) ? parsedBody.stream_options : {};
+        if (existingOpts.include_usage === undefined) {
+          parsedBody.stream_options = { ...existingOpts, include_usage: true };
+          modified = true;
+        }
+      }
+      if (modified) {
         forwardBody = JSON.stringify(parsedBody);
       }
     }
@@ -584,17 +668,76 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
     const startedAt = performance.now();
     const upstreamUrl = `${upstreamBase}${pathname}${url.search}`;
 
-    let upstreamRes: Response;
-    try {
-      upstreamRes = await fetch(upstreamUrl, {
+    const fetchUpstream = (bodyStr: string) =>
+      fetch(upstreamUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           ...(isStream ? { Accept: "text/event-stream" } : {}),
         },
-        body: forwardBody,
+        body: bodyStr,
         signal: req.signal,
       });
+
+    let upstreamRes: Response;
+    let preReadErrorText: string | null = null;
+    try {
+      upstreamRes = await fetchUpstream(forwardBody);
+      if (
+        upstreamRes.status === 400 &&
+        pathname === "/v1/chat/completions" &&
+        normalizedBody &&
+        Array.isArray(normalizedBody.messages) &&
+        settings.contextCompressionMode !== "off"
+      ) {
+        const errText = await upstreamRes.text();
+        const overflow = parseExceedContextError(400, errText);
+        if (overflow) {
+          const prevOrigTokens = compressionInfo?.compressed
+            ? compressionInfo.originalTokens
+            : overflow.nPromptTokens;
+          const retryComp = await compressChatCompletionContext({
+            messages: normalizedBody.messages as ChatMessage[],
+            tools: Array.isArray(normalizedBody.tools) ? normalizedBody.tools : undefined,
+            model: requestedModel,
+            nCtx: overflow.nCtx,
+            maxTokens:
+              typeof normalizedBody.max_tokens === "number"
+                ? normalizedBody.max_tokens
+                : undefined,
+            mode: settings.contextCompressionMode,
+            triggerPct: settings.contextTriggerPct,
+            targetPct: settings.contextTargetPct,
+            preserveRecentMessages: settings.contextPreserveRecentMessages,
+            upstreamBase,
+            signal: req.signal,
+            forceCompress: true,
+            observedPromptTokens: overflow.nPromptTokens,
+            chatTemplateKwargs: normalizedBody.chat_template_kwargs,
+            reasoningEffort: normalizedBody.reasoning_effort,
+          });
+          if (retryComp.compressed) {
+            compressionInfo = {
+              ...retryComp,
+              originalTokens: Math.max(prevOrigTokens, retryComp.originalTokens),
+              tokensSaved: Math.max(
+                0,
+                Math.max(prevOrigTokens, retryComp.originalTokens) - retryComp.compressedTokens
+              ),
+            };
+            normalizedBody = {
+              ...normalizedBody,
+              messages: retryComp.messages,
+            };
+            forwardBody = JSON.stringify(normalizedBody);
+            upstreamRes = await fetchUpstream(forwardBody);
+          } else {
+            preReadErrorText = errText;
+          }
+        } else {
+          preReadErrorText = errText;
+        }
+      }
     } catch (err) {
       return jsonError(
         502,
@@ -604,13 +747,26 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       );
     }
 
+    const compressionHeaders: Record<string, string> = {};
+    if (compressionInfo?.compressed) {
+      compressionHeaders["X-Llama-Host-Context-Compressed"] = "true";
+      compressionHeaders["X-Llama-Host-Context-Original-Tokens"] = String(
+        compressionInfo.originalTokens
+      );
+      compressionHeaders["X-Llama-Host-Context-Compressed-Tokens"] = String(
+        compressionInfo.compressedTokens
+      );
+      compressionHeaders["X-Llama-Host-Context-Stage"] = compressionInfo.stage;
+    }
+
     if (!upstreamRes.ok || !isStream || !upstreamRes.body) {
-      let text = await upstreamRes.text();
+      let text = preReadErrorText ?? (await upstreamRes.text());
       const durationMs = performance.now() - startedAt;
 
       let promptTokens = 0;
       let completionTokens = 0;
       let totalTokens = 0;
+      let cachedTokens = 0;
       let tokensPerSec: number | null = null;
 
       try {
@@ -622,10 +778,34 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
             total_tokens?: number;
             input_tokens?: number;
             output_tokens?: number;
+            cache_read_input_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+            input_tokens_details?: { cached_tokens?: number };
           };
-          timings?: { predicted_per_second?: number; predicted_n?: number; prompt_n?: number };
+          timings?: {
+            predicted_per_second?: number;
+            predicted_n?: number;
+            prompt_n?: number;
+            cache_n?: number;
+          };
         } & Record<string, unknown>;
-        promptTokens = json.usage?.prompt_tokens ?? json.usage?.input_tokens ?? json.timings?.prompt_n ?? 0;
+        const usageCached =
+          json.usage?.prompt_tokens_details?.cached_tokens ??
+          json.usage?.input_tokens_details?.cached_tokens ??
+          json.usage?.cache_read_input_tokens;
+        cachedTokens = Math.max(
+          0,
+          Math.round(usageCached ?? json.timings?.cache_n ?? 0)
+        );
+        if (
+          json.usage?.input_tokens !== undefined &&
+          json.usage?.cache_read_input_tokens !== undefined
+        ) {
+          promptTokens = json.usage.input_tokens + cachedTokens;
+        } else {
+          promptTokens =
+            json.usage?.prompt_tokens ?? json.usage?.input_tokens ?? json.timings?.prompt_n ?? 0;
+        }
         completionTokens =
           json.usage?.completion_tokens ?? json.usage?.output_tokens ?? json.timings?.predicted_n ?? 0;
         totalTokens = json.usage?.total_tokens ?? promptTokens + completionTokens;
@@ -636,6 +816,11 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         }
 
         if (upstreamRes.ok && pathname === "/v1/chat/completions") {
+          if (cachedTokens > 0 && isPlainObject(json.usage) && !json.usage.prompt_tokens_details) {
+            (json.usage as Record<string, unknown>).prompt_tokens_details = {
+              cached_tokens: cachedTokens,
+            };
+          }
           const transformed = transformChatCompletionResponse(json, settings.thinkingOutputMode);
           text = JSON.stringify(transformed);
         }
@@ -644,7 +829,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       }
 
       if (upstreamRes.ok) {
-        deps.telemetry.recordGatewayUsage(promptTokens, completionTokens);
+        deps.telemetry.recordGatewayUsage(promptTokens, completionTokens, cachedTokens);
       }
 
       recordRequestUsage({
@@ -653,6 +838,9 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         promptTokens,
         completionTokens,
         totalTokens,
+        cachedTokens,
+        contextCompressed: Boolean(compressionInfo?.compressed),
+        compressedTokensSaved: compressionInfo?.compressed ? compressionInfo.tokensSaved : 0,
         durationMs,
         ttftMs: upstreamRes.ok ? durationMs : null,
         tokensPerSec,
@@ -665,6 +853,8 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         headers: {
           "Content-Type": upstreamRes.headers.get("content-type") || "application/json",
           ...CORS_HEADERS,
+          ...compressionHeaders,
+          ...(cachedTokens > 0 ? { "X-Llama-Host-Cached-Tokens": String(cachedTokens) } : {}),
         },
       });
     }
@@ -684,6 +874,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
     let promptTokens = 0;
     let completionTokens = 0;
     let totalTokens = 0;
+    let cachedTokens = 0;
     let serverTokPerSec: number | null = null;
     let finalized = false;
 
@@ -698,13 +889,16 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
       const rate =
         serverTokPerSec ?? (finalComp > 0 ? (finalComp / decodeMs) * 1000 : null);
 
-      deps.telemetry.recordGatewayUsage(promptTokens, finalComp);
+      deps.telemetry.recordGatewayUsage(promptTokens, finalComp, cachedTokens);
       recordRequestUsage({
         endpoint: pathname,
         model: requestedModel,
         promptTokens,
         completionTokens: finalComp,
         totalTokens: finalTotal,
+        cachedTokens,
+        contextCompressed: Boolean(compressionInfo?.compressed),
+        compressedTokensSaved: compressionInfo?.compressed ? compressionInfo.tokensSaved : 0,
         durationMs,
         ttftMs,
         tokensPerSec: rate,
@@ -755,18 +949,38 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
             total_tokens?: number;
             input_tokens?: number;
             output_tokens?: number;
+            cache_read_input_tokens?: number;
+            prompt_tokens_details?: { cached_tokens?: number };
+            input_tokens_details?: { cached_tokens?: number };
           }
         | undefined;
       if (usage) {
+        const msgCache =
+          usage.prompt_tokens_details?.cached_tokens ??
+          usage.input_tokens_details?.cached_tokens ??
+          usage.cache_read_input_tokens;
+        if (typeof msgCache === "number") {
+          cachedTokens = Math.max(0, Math.round(msgCache));
+        }
         if (usage.prompt_tokens !== undefined) promptTokens = usage.prompt_tokens;
-        if (usage.input_tokens !== undefined) promptTokens = usage.input_tokens;
+        if (usage.input_tokens !== undefined) {
+          promptTokens =
+            usage.cache_read_input_tokens !== undefined
+              ? usage.input_tokens + Math.max(0, Math.round(usage.cache_read_input_tokens))
+              : usage.input_tokens;
+        }
         if (usage.completion_tokens !== undefined) completionTokens = usage.completion_tokens;
         if (usage.output_tokens !== undefined) completionTokens = usage.output_tokens;
         if (usage.total_tokens !== undefined) totalTokens = usage.total_tokens;
       }
 
       const timings = obj.timings as
-        | { predicted_per_second?: number; predicted_n?: number; prompt_n?: number }
+        | {
+            predicted_per_second?: number;
+            predicted_n?: number;
+            prompt_n?: number;
+            cache_n?: number;
+          }
         | undefined;
       if (timings) {
         if (timings.prompt_n !== undefined && promptTokens === 0) {
@@ -774,6 +988,9 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         }
         if (timings.predicted_n !== undefined && completionTokens === 0) {
           completionTokens = timings.predicted_n;
+        }
+        if (typeof timings.cache_n === "number" && cachedTokens === 0) {
+          cachedTokens = Math.max(0, Math.round(timings.cache_n));
         }
         if (timings.predicted_per_second !== undefined) {
           serverTokPerSec = timings.predicted_per_second;
@@ -880,6 +1097,7 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
         ...CORS_HEADERS,
+        ...compressionHeaders,
       },
     });
   };
