@@ -156,8 +156,16 @@ export function useTelemetry(): TelemetryStore {
             }
             case "download": {
               const dl = msg.data;
-              setDownloads((prev) => ({ ...prev, [dl.id]: dl }));
-              if (dl.status === "completed") {
+              setDownloads((prev) => {
+                const next: Record<string, DownloadProgress> = {};
+                for (const [id, existing] of Object.entries(prev)) {
+                  if (dl.kind === "runtime" && existing.kind === "runtime" && id !== dl.id) continue;
+                  next[id] = existing;
+                }
+                next[dl.id] = dl;
+                return next;
+              });
+              if (dl.status === "completed" || dl.status === "error" || dl.status === "cancelled") {
                 void refreshAll();
               }
               break;

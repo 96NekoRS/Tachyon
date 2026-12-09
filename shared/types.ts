@@ -173,6 +173,8 @@ export interface RuntimeStatus {
   cudaDevicesDetected: string[];
   cudaRuntimePresent: boolean;
   availableRelease: LlamaReleaseAssetInfo | null;
+  /** True when no binary is installed or the latest CUDA 13 release is newer. */
+  updateAvailable: boolean;
 }
 
 export interface DownloadProgress {

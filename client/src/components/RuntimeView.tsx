@@ -53,6 +53,7 @@ export function RuntimeView({
   const [newDir, setNewDir] = useState("");
   const [newNgramDir, setNewNgramDir] = useState("");
   const [saving, setSaving] = useState(false);
+  const [installing, setInstalling] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const hydratedSettingsKey = useRef<string | null>(null);
 
@@ -101,13 +102,39 @@ export function RuntimeView({
     void probeCuda();
   }, []);
 
-  const runtimeDl = Object.values(downloads).find((d) => d.kind === "runtime");
+  const runtimeDownloads = Object.values(downloads).filter((d) => d.kind === "runtime");
+  const runtimeDl =
+    runtimeDownloads.find((d) =>
+      d.status === "downloading" || d.status === "extracting" || d.status === "verifying"
+    ) ?? runtimeDownloads[runtimeDownloads.length - 1];
+  const runtimeIsCurrent = Boolean(liveRuntime?.binaryFound) && liveRuntime?.updateAvailable === false;
+  const runtimeInProgress =
+    runtimeDl?.status === "downloading" ||
+    runtimeDl?.status === "extracting" ||
+    runtimeDl?.status === "verifying";
+  const runtimeBusy = installing || runtimeInProgress;
+
+  useEffect(() => {
+    if (!runtimeDl) return;
+    if (
+      runtimeDl.status === "downloading" ||
+      runtimeDl.status === "extracting" ||
+      runtimeDl.status === "verifying" ||
+      runtimeDl.status === "completed" ||
+      runtimeDl.status === "error" ||
+      runtimeDl.status === "cancelled"
+    ) {
+      setInstalling(false);
+    }
+  }, [runtimeDl?.id, runtimeDl?.status]);
 
   const handleInstallRuntime = async () => {
     setFeedback(null);
+    setInstalling(true);
     try {
       await api.installRuntime();
     } catch (err) {
+      setInstalling(false);
       setFeedback((err as Error).message);
     }
   };
@@ -303,25 +330,32 @@ export function RuntimeView({
                   Official ggml-org/llama.cpp CUDA 13 Release
                 </div>
                 <div className="text-[11px] text-slate-400">
-                  {liveRuntime?.availableRelease
-                    ? `${liveRuntime.availableRelease.tagName} · CUDA ${liveRuntime.availableRelease.cudaVersion} (${formatBytes(
-                        liveRuntime.availableRelease.llamaSizeBytes +
-                          (liveRuntime.availableRelease.cudartSizeBytes ?? 0)
-                      )})`
-                    : "Downloads llama-server + matching cudart CUDA 13 runtime into ./runtime/llama-cpp"}
+                  {runtimeIsCurrent
+                    ? `${liveRuntime?.availableRelease?.tagName ?? liveRuntime?.versionString} is already installed`
+                    : liveRuntime?.availableRelease
+                      ? `${liveRuntime.availableRelease.tagName} · CUDA ${liveRuntime.availableRelease.cudaVersion} (${formatBytes(
+                          liveRuntime.availableRelease.llamaSizeBytes +
+                            (liveRuntime.availableRelease.cudartSizeBytes ?? 0)
+                        )})`
+                      : "Downloads llama-server + matching cudart CUDA 13 runtime into ./runtime/llama-cpp"}
                 </div>
               </div>
 
-              {runtimeDl &&
-              (runtimeDl.status === "downloading" ||
-                runtimeDl.status === "extracting" ||
-                runtimeDl.status === "verifying") ? (
+              {runtimeIsCurrent && !runtimeBusy ? (
+                <span className="rounded-full bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300">
+                  Up to date
+                </span>
+              ) : runtimeBusy ? (
                 <button
                   type="button"
-                  onClick={() => api.cancelRuntimeInstall()}
-                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white"
+                  onClick={() => {
+                    if (!runtimeInProgress) return;
+                    void api.cancelRuntimeInstall();
+                  }}
+                  disabled={!runtimeInProgress}
+                  className="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-60"
                 >
-                  Cancel
+                  {runtimeInProgress ? "Cancel" : "Starting..."}
                 </button>
               ) : (
                 <button
@@ -335,7 +369,10 @@ export function RuntimeView({
               )}
             </div>
 
-            {runtimeDl && (
+            {installing && !runtimeInProgress && (
+              <p className="mt-3 text-[11px] text-slate-300">Starting update...</p>
+            )}
+            {runtimeDl && (!installing || runtimeInProgress) && (
               <div className="mt-3 space-y-1">
                 <div className="flex justify-between text-[11px] text-slate-300">
                   <span>{runtimeDl.message}</span>

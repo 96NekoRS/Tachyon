@@ -32,6 +32,7 @@ import {
   findLlamaServerBinary,
   getRuntimeStatus,
   installLatestCuda13Runtime,
+  isRuntimeInstallActive,
 } from "../runtime/downloader.ts";
 import {
   cancelModelDownload,
@@ -413,6 +414,10 @@ export function createApiHandler(deps: ApiRouterDeps) {
 
       // POST /api/runtime/install
       if (req.method === "POST" && url.pathname === "/api/runtime/install") {
+        if (isRuntimeInstallActive()) {
+          return apiError(409, "A runtime installation is already in progress.");
+        }
+        await deps.hostManager.stop();
         void installLatestCuda13Runtime((p) => {
           deps.broadcastDownload(p);
         }).catch((err) => {

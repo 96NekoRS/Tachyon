@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { extractZipWithDotNet } from "../server/src/runtime/downloader.ts";
+import { extractZipWithDotNet, isRuntimeUpdateAvailable } from "../server/src/runtime/downloader.ts";
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -30,5 +30,15 @@ describe("llama.cpp archive extraction", () => {
     const dest = path.join(root, "out");
     await extractZipWithDotNet(zipPath, dest);
     expect(fs.readFileSync(path.join(dest, "nested", "hello.txt"), "utf8")).toBe("llama.cpp");
+  });
+
+  test("hides the runtime update when the installed build matches the latest release", () => {
+    const current = "version: 1.1.1-dev (build 13084, commit 307ffd874)";
+    expect(isRuntimeUpdateAvailable(current, "b13084")).toBe(false);
+    expect(isRuntimeUpdateAvailable(current, "b13085")).toBe(true);
+    expect(isRuntimeUpdateAvailable(current, null)).toBe(false);
+    expect(isRuntimeUpdateAvailable(null, "b13084")).toBe(true);
+    expect(isRuntimeUpdateAvailable("version: 1.0.0", "v1.1.1")).toBe(true);
+    expect(isRuntimeUpdateAvailable("version: 1.1.1", "v1.1.1")).toBe(false);
   });
 });
