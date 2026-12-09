@@ -58,6 +58,21 @@ export function isLocalModelNgram(modelDir: string, ngramPath: string): boolean 
   return false;
 }
 
+export function findLocalMmprojFiles(modelDir: string): string[] {
+  const resolvedDir = path.resolve(modelDir);
+  if (!fs.existsSync(resolvedDir)) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(resolvedDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  return entries
+    .filter((entry) => entry.isFile() && isGgufFilename(entry.name) && /mmproj/i.test(entry.name))
+    .map((entry) => path.join(resolvedDir, entry.name))
+    .sort();
+}
+
 export function findLocalNgramFiles(modelDir: string): string[] {
   const resolvedDir = path.resolve(modelDir);
   const found = new Set<string>();
@@ -219,10 +234,18 @@ export function scanModelLibrary(
 
   const normalizedNgramDirs = ngramDirs.filter(Boolean).map((d) => path.resolve(d).toLowerCase());
   const sidecarsByDir = new Map<string, string[]>();
+  const mmprojByDir = new Map<string, string[]>();
   const ngramFiles: PleNgramFileInfo[] = [];
   const mainParsed: GgufModelInfo[] = [];
 
   for (const group of modelGroups) {
+    if (/mmproj/i.test(path.basename(group.primary))) {
+      const dirKey = path.resolve(path.dirname(group.primary)).toLowerCase();
+      const list = mmprojByDir.get(dirKey) ?? [];
+      list.push(path.resolve(group.primary));
+      mmprojByDir.set(dirKey, list);
+      continue;
+    }
     const inNgramFolder = isInsideNgramFolder(group.primary, normalizedNgramDirs);
     try {
       const stat = fs.statSync(group.primary);
@@ -290,10 +313,12 @@ export function scanModelLibrary(
   for (const m of mainParsed) {
     const sidecars = sidecarsByDir.get(m.directory) ?? [];
     const rankedPle = rankNgramFilesForModel(m, ngramFiles);
+    const dirKey = path.resolve(m.directory).toLowerCase();
     const enriched: GgufModelInfo = {
       ...m,
       sidecarMtpPaths: sidecars,
       pleNgramPaths: rankedPle,
+      mmprojPaths: [...(mmprojByDir.get(dirKey) ?? [])].sort(),
     };
     const profile = getModelProfile(m.path);
     const hydratedConfig = hydrateProfileWithLocalPle(enriched, profile);
@@ -350,6 +375,6 @@ export function getSingleModelInfo(
   if (matched) return matched;
 
   const inspected = inspectGgufModel(resolved);
-  if (inspected.isPleNgramFile || inspected.isSidecarMtpFile) return null;
+  if (inspected.isPleNgramFile || inspected.isSidecarMtpFile || inspected.isMmprojFile) return null;
   return inspected;
 }

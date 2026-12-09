@@ -304,4 +304,37 @@ describe("Multi-stage Context Compression Engine", () => {
     );
     expect(parsedErr).toEqual({ nPromptTokens: 4120, nCtx: 4096 });
   });
+
+  test("tool compaction keeps image attachments on the rewritten message", async () => {
+    const image = { type: "image_url", image_url: { url: "data:image/png;base64,aaaa" } };
+    const res = await compressChatCompletionContext({
+      messages: [
+        { role: "user", content: "Inspect the screenshot and log" },
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            { id: "t1", type: "function", function: { name: "read", arguments: "{}" } },
+          ],
+        },
+        {
+          role: "tool",
+          tool_call_id: "t1",
+          name: "read",
+          content: [{ type: "text", text: "log line with detail\n".repeat(80) }, image],
+        },
+        { role: "user", content: "What does the image show?" },
+        { role: "assistant", content: "Looking now." },
+      ],
+      model: "vision-file-test",
+      nCtx: 700,
+      mode: "extractive",
+      triggerPct: 60,
+      targetPct: 40,
+      preserveRecentMessages: 2,
+    });
+
+    expect(res.compressed).toBe(true);
+    expect(JSON.stringify(res.messages)).toContain("data:image/png;base64,aaaa");
+  });
 });

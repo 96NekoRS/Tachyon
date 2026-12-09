@@ -19,6 +19,7 @@ import {
   updateSettings,
 } from "../db/database.ts";
 import {
+  findLocalMmprojFiles,
   findLocalNgramFiles,
   getSingleModelInfo,
   hydrateModelProfiles,
@@ -98,6 +99,17 @@ function applyLaunchPleSafeguard(
     };
   }
   return cfg;
+}
+
+function applyLaunchMmprojSafeguard(
+  cfg: HostLaunchConfig,
+  modelInfo: GgufModelInfo | null
+): HostLaunchConfig {
+  if (cfg.mmprojPath && cfg.mmprojPath.trim()) return cfg;
+  const local = findLocalMmprojFiles(path.dirname(cfg.modelPath));
+  const fallback = local[0] ?? modelInfo?.mmprojPaths?.[0] ?? null;
+  if (!fallback) return cfg;
+  return { ...cfg, mmprojPath: fallback };
 }
 
 export function createApiHandler(deps: ApiRouterDeps) {
@@ -346,7 +358,10 @@ export function createApiHandler(deps: ApiRouterDeps) {
           body.config,
           "pleNgramPath"
         );
-        const launchConfig = applyLaunchPleSafeguard(rawConfig, modelInfo, explicitPleProvided);
+        const launchConfig = applyLaunchMmprojSafeguard(
+          applyLaunchPleSafeguard(rawConfig, modelInfo, explicitPleProvided),
+          modelInfo
+        );
 
         saveModelProfile(launchConfig.modelPath, launchConfig);
         updateSettings({ lastModelPath: path.resolve(launchConfig.modelPath) });
@@ -373,10 +388,9 @@ export function createApiHandler(deps: ApiRouterDeps) {
         if (!binaryPath) {
           return apiError(400, "llama-server binary not found.");
         }
-        const launchCfg = applyLaunchPleSafeguard(
-          cfg,
-          current.activeModel,
-          Boolean(cfg.pleNgramPath)
+        const launchCfg = applyLaunchMmprojSafeguard(
+          applyLaunchPleSafeguard(cfg, current.activeModel, Boolean(cfg.pleNgramPath)),
+          current.activeModel
         );
         const state = await deps.hostManager.start(binaryPath, launchCfg, current.activeModel);
         return json({ state }, state.state === "running" ? 200 : 500);

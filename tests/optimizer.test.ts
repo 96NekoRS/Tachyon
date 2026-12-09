@@ -87,6 +87,8 @@ function makeQwen4DenseModel(): GgufModelInfo {
     pleNgramSize: 0,
     pleSizeBytes: 0,
     isPleNgramFile: false,
+    isMmprojFile: false,
+    mmprojPaths: [],
     pleNgramPaths: [],
     modifiedAt: Date.now(),
   };
@@ -129,6 +131,8 @@ function makeQwen4LargeMoeModel(): GgufModelInfo {
     pleNgramSize: 0,
     pleSizeBytes: 0,
     isPleNgramFile: false,
+    isMmprojFile: false,
+    mmprojPaths: [],
     pleNgramPaths: [],
     modifiedAt: Date.now(),
   };

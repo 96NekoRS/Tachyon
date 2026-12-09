@@ -999,4 +999,81 @@ describe("Tachyon OpenAI API & Control Plane", () => {
     expect(getModelProfile(flipped)?.config.modelAlias).toBe(alias);
     saveModelProfile(modelFilePath, saved);
   });
+
+  test("normalizes OpenAI and Anthropic file attachments for llama-server", async () => {
+    const notes = Buffer.from("# Hello from notes\n", "utf8").toString("base64");
+    const res = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Summarize the attachments" },
+              {
+                type: "file",
+                file: {
+                  filename: "notes.md",
+                  file_data: `data:text/markdown;base64,${notes}`,
+                },
+              },
+              {
+                type: "image_url",
+                image_url: { url: "data:image/png;base64,aaaa" },
+              },
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/jpeg", data: "bbbb" },
+              },
+            ],
+          },
+        ],
+        stream: false,
+      }),
+    });
+    expect(res.status).toBe(200);
+    const content = (lastUpstreamChatBody?.messages as Array<{ content: unknown }>)[0].content as Array<{
+      type: string;
+      text?: string;
+      image_url?: { url: string };
+    }>;
+    expect(content[0].type).toBe("text");
+    expect(content[0].text).toContain("Summarize the attachments");
+    expect(content[0].text).toContain('<file name="notes.md">');
+    expect(content[0].text).toContain("# Hello from notes");
+    expect(content[1]).toEqual({
+      type: "image_url",
+      image_url: { url: "data:image/png;base64,aaaa" },
+    });
+    expect(content[2]).toEqual({
+      type: "image_url",
+      image_url: { url: "data:image/jpeg;base64,bbbb" },
+    });
+
+    const textOnly = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "document",
+                title: "plain.txt",
+                source: { type: "text", media_type: "text/plain", data: "line one" },
+              },
+            ],
+          },
+        ],
+        stream: false,
+      }),
+    });
+    expect(textOnly.status).toBe(200);
+    const textContent = (lastUpstreamChatBody?.messages as Array<{ content: unknown }>)[0].content;
+    expect(textContent).toBe('<file name="plain.txt">\nline one\n</file>');
+  });
 });

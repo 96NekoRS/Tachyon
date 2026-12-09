@@ -39,6 +39,227 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
+const MAX_INLINED_FILE_CHARS = 120_000;
+const MAX_IMAGE_URL_CHARS = 12_000_000;
+
+interface NormalizedImagePart {
+  type: "image_url";
+  image_url: { url: string };
+}
+
+function safeFileName(name: unknown): string {
+  const raw = typeof name === "string" && name.trim() ? name.trim() : "file";
+  return raw.replace(/[\r\n"]/g, "_").slice(0, 180);
+}
+
+function parseDataUrl(url: string): { mediaType: string; payload: string; base64: boolean } | null {
+  const match = /^data:([^;,]+)?((?:;[^,]*)*),([\s\S]*)$/i.exec(url);
+  if (!match) return null;
+  return {
+    mediaType: (match[1] || "application/octet-stream").toLowerCase(),
+    base64: /;base64/i.test(match[2] || ""),
+    payload: match[3],
+  };
+}
+
+function isImageMedia(mediaType: string): boolean {
+  return mediaType.toLowerCase().startsWith("image/");
+}
+
+function isTextMedia(mediaType: string): boolean {
+  const type = mediaType.toLowerCase();
+  return (
+    type.startsWith("text/") ||
+    type === "application/json" ||
+    type === "application/xml" ||
+    type === "application/yaml" ||
+    type === "application/x-yaml" ||
+    type === "application/javascript" ||
+    type === "application/typescript" ||
+    type.endsWith("+json") ||
+    type.endsWith("+xml")
+  );
+}
+
+function decodeBase64Text(payload: string): string | null {
+  try {
+    const bytes = Buffer.from(payload.replace(/\s/g, ""), "base64");
+    if (bytes.length === 0 || bytes.includes(0)) return null;
+    const text = bytes.toString("utf8");
+    if (text.includes("\uFFFD")) return null;
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+function clipText(text: string): string {
+  if (text.length <= MAX_INLINED_FILE_CHARS) return text;
+  return `${text.slice(0, MAX_INLINED_FILE_CHARS)}\n\n... [truncated]`;
+}
+
+function fileTextBlock(name: string, text: string): string {
+  return `<file name="${safeFileName(name)}">\n${clipText(text)}\n</file>`;
+}
+
+function imagePartFromUrl(url: string): NormalizedImagePart | { note: string } {
+  if (url.length > MAX_IMAGE_URL_CHARS) {
+    return { note: "[Image omitted: larger than the API attachment limit]" };
+  }
+  return { type: "image_url", image_url: { url } };
+}
+
+function payloadToParts(
+  raw: string,
+  mediaType: string | undefined,
+  filename: string
+): Array<string | NormalizedImagePart> {
+  const type = (mediaType || "").toLowerCase();
+  const data = parseDataUrl(raw);
+  if (data) {
+    if (isImageMedia(data.mediaType)) {
+      const image = imagePartFromUrl(raw);
+      return "note" in image ? [image.note] : [image];
+    }
+    let text: string | null = null;
+    if (data.base64) {
+      text = decodeBase64Text(data.payload);
+    } else {
+      try {
+        text = decodeURIComponent(data.payload);
+      } catch {
+        text = data.payload;
+      }
+    }
+    if (text !== null && (isTextMedia(data.mediaType) || !data.mediaType.startsWith("application/"))) {
+      return [fileTextBlock(filename, text)];
+    }
+    return [
+      `[Attached file ${safeFileName(filename)} (${data.mediaType}) was not inlined. Send text or an image.]`,
+    ];
+  }
+
+  if (isImageMedia(type)) {
+    const url = raw.startsWith("data:") ? raw : `data:${type};base64,${raw.replace(/\s/g, "")}`;
+    const image = imagePartFromUrl(url);
+    return "note" in image ? [image.note] : [image];
+  }
+
+  if (!type || isTextMedia(type)) {
+    const decoded = !type && /^[A-Za-z0-9+/=\s]+$/.test(raw) && raw.length > 32
+      ? decodeBase64Text(raw)
+      : null;
+    return [fileTextBlock(filename, decoded ?? raw)];
+  }
+
+  const decoded = decodeBase64Text(raw);
+  if (decoded !== null) return [fileTextBlock(filename, decoded)];
+  return [
+    `[Attached file ${safeFileName(filename)} (${type || "unknown"}) was not inlined. Send text or an image.]`,
+  ];
+}
+
+function imageUrlOf(value: unknown): string | null {
+  if (typeof value === "string" && value.trim()) return value.trim();
+  if (isPlainObject(value) && typeof value.url === "string" && value.url.trim()) return value.url.trim();
+  return null;
+}
+
+/**
+ * Turns OpenAI, Responses, and Anthropic file/image content parts into the
+ * text plus `image_url` parts llama-server accepts.
+ */
+export function normalizeMessageContent(content: unknown): unknown {
+  const parts = Array.isArray(content)
+    ? content
+    : isPlainObject(content) && typeof content.type === "string"
+      ? [content]
+      : null;
+  if (!parts) return content;
+
+  const texts: string[] = [];
+  const images: NormalizedImagePart[] = [];
+
+  for (const part of parts) {
+    if (typeof part === "string") {
+      if (part) texts.push(part);
+      continue;
+    }
+    if (!isPlainObject(part)) continue;
+    const type = typeof part.type === "string" ? part.type : "";
+
+    if (type === "text" || type === "input_text" || type === "output_text") {
+      if (typeof part.text === "string" && part.text) texts.push(part.text);
+      continue;
+    }
+
+    if (type === "image_url" || type === "input_image") {
+      const url = imageUrlOf(part.image_url) ?? imageUrlOf(part.url);
+      if (!url) continue;
+      const image = imagePartFromUrl(url);
+      if ("note" in image) texts.push(image.note);
+      else images.push(image);
+      continue;
+    }
+
+    if (type === "image") {
+      const direct = imageUrlOf(part.url) ?? imageUrlOf(part.image_url);
+      if (direct) {
+        const image = imagePartFromUrl(direct);
+        if ("note" in image) texts.push(image.note);
+        else images.push(image);
+        continue;
+      }
+      const source = isPlainObject(part.source) ? part.source : null;
+      if (source?.type === "base64" && typeof source.data === "string") {
+        const media = typeof source.media_type === "string" ? source.media_type : "image/png";
+        const image = imagePartFromUrl(`data:${media};base64,${source.data}`);
+        if ("note" in image) texts.push(image.note);
+        else images.push(image);
+      } else if (source?.type === "url" && typeof source.url === "string") {
+        const image = imagePartFromUrl(source.url);
+        if ("note" in image) texts.push(image.note);
+        else images.push(image);
+      }
+      continue;
+    }
+
+    if (type === "file" || type === "input_file" || type === "document") {
+      const file = isPlainObject(part.file) ? part.file : part;
+      const source = isPlainObject(part.source) ? part.source : null;
+      const filename = safeFileName(
+        file.filename ?? file.name ?? part.filename ?? part.title ?? source?.name ?? "file"
+      );
+      const mediaType =
+        (typeof file.mime_type === "string" && file.mime_type) ||
+        (typeof file.media_type === "string" && file.media_type) ||
+        (typeof source?.media_type === "string" && source.media_type) ||
+        undefined;
+      const raw =
+        (typeof file.file_data === "string" && file.file_data) ||
+        (typeof part.file_data === "string" && part.file_data) ||
+        (typeof source?.data === "string" && source.data) ||
+        (typeof file.url === "string" && file.url) ||
+        "";
+      if (!raw) {
+        texts.push(`[Attached file ${filename} had no data.]`);
+        continue;
+      }
+      for (const piece of payloadToParts(raw, mediaType, filename)) {
+        if (typeof piece === "string") texts.push(piece);
+        else images.push(piece);
+      }
+    }
+  }
+
+  const text = texts.filter(Boolean).join("\n\n");
+  if (images.length === 0) return text;
+  const out: Array<{ type: "text"; text: string } | NormalizedImagePart> = [];
+  if (text) out.push({ type: "text", text });
+  out.push(...images);
+  return out;
+}
+
 function jsonError(
   status: number,
   message: string,
@@ -145,14 +366,16 @@ export function normalizeChatCompletionRequest(
   if (Array.isArray(next.messages)) {
     next.messages = next.messages.map((item) => {
       if (!isPlainObject(item)) return item;
+      const normalizedContent = normalizeMessageContent(item.content);
+      const withContent = normalizedContent === item.content ? item : { ...item, content: normalizedContent };
       if (
-        typeof item.reasoning === "string" &&
-        item.reasoning.length > 0 &&
-        item.reasoning_content === undefined
+        typeof withContent.reasoning === "string" &&
+        withContent.reasoning.length > 0 &&
+        withContent.reasoning_content === undefined
       ) {
-        return { ...item, reasoning_content: item.reasoning };
+        return { ...withContent, reasoning_content: withContent.reasoning };
       }
-      return item;
+      return withContent;
     });
   }
 

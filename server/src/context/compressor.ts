@@ -118,8 +118,17 @@ function extractTextFromContent(content: unknown): { text: string; imageCount: n
   return { text: JSON.stringify(content), imageCount: 0 };
 }
 
+function isPreservedMediaPart(part: unknown): boolean {
+  if (!isPlainObject(part)) return false;
+  const type = typeof part.type === "string" ? part.type : "";
+  return type === "image_url" || type === "input_image" || type === "image";
+}
+
 function writeTextToContent(msg: ChatMessage, text: string): ChatMessage {
-  return { ...msg, content: text };
+  if (!Array.isArray(msg.content)) return { ...msg, content: text };
+  const media = msg.content.filter(isPreservedMediaPart);
+  if (media.length === 0) return { ...msg, content: text };
+  return { ...msg, content: [{ type: "text", text }, ...media] };
 }
 
 export function estimateMessageTokens(msg: ChatMessage, scaleFactor = 1): number {
@@ -613,15 +622,34 @@ function buildExtractiveDigest(blocks: ChatMessage[][], maxChars: number): strin
   return joined.length <= maxChars ? joined : joined.slice(0, maxChars - 16) + "\n... [truncated]";
 }
 
+function collectMediaParts(blocks: ChatMessage[][]): unknown[] {
+  const media: unknown[] = [];
+  for (const block of blocks) {
+    for (const msg of block) {
+      if (!Array.isArray(msg.content)) continue;
+      for (const part of msg.content) {
+        if (isPreservedMediaPart(part)) media.push(part);
+      }
+    }
+  }
+  return media;
+}
+
 function wrapSummaryBlocks(
   summaryText: string,
-  tailBlocks: ChatMessage[][]
+  tailBlocks: ChatMessage[][],
+  media: unknown[] = []
 ): ChatMessage[][] {
   const trimmed = summaryText.trim().startsWith("[Compressed Conversation Context Summary]")
     ? summaryText.trim()
     : `[Compressed Conversation Context Summary]\n${summaryText.trim()}`;
 
-  const summaryBlock: ChatMessage[] = [{ role: "user", content: trimmed }];
+  const summaryBlock: ChatMessage[] = [
+    {
+      role: "user",
+      content: media.length > 0 ? [{ type: "text", text: trimmed }, ...media] : trimmed,
+    },
+  ];
   const firstTailRole = tailBlocks[0]?.[0]?.role;
 
   // Keep clean user/assistant alternation when preserved tail begins with a user message
@@ -996,7 +1024,8 @@ export async function compressChatCompletionContext(
       summaryStage = "extractive";
     }
 
-    currentPrefixBlocks = wrapSummaryBlocks(summaryText, currentTailBlocks);
+    const summarizedMedia = collectMediaParts(currentPrefixBlocks);
+    currentPrefixBlocks = wrapSummaryBlocks(summaryText, currentTailBlocks, summarizedMedia);
     highestStage = summaryStage;
     const candidate = flattenBlocks(leadingSystem, [...currentPrefixBlocks, ...currentTailBlocks]);
     const tok = measureWorking(candidate);
@@ -1072,7 +1101,11 @@ export async function compressChatCompletionContext(
       mergedForDigest,
       Math.max(800, Math.floor(usableBudget * 0.28 * 3.0))
     );
-    currentPrefixBlocks = wrapSummaryBlocks(digest, currentTailBlocks);
+    currentPrefixBlocks = wrapSummaryBlocks(
+      digest,
+      currentTailBlocks,
+      collectMediaParts(mergedForDigest)
+    );
     emergencyChanged = true;
   }
 

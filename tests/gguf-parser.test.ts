@@ -282,4 +282,27 @@ describe("GGUF binary parser & scanner", () => {
     expect(library.ngramFiles[0].path).toBe(path.resolve(localNgramPath));
     expect(library.models[0].pleNgramPaths[0]).toBe(path.resolve(localNgramPath));
   });
+
+  test("pairs an mmproj GGUF in the model directory and does not list it as a model", () => {
+    const root = makeTempDir();
+    const modelPath = path.join(root, "Qwen4-35B-A3B.gguf");
+    const mmprojPath = path.join(root, "mmproj-Qwen4-35B-A3B-BF16.gguf");
+    fs.writeFileSync(
+      modelPath,
+      buildSyntheticGguf(
+        [
+          { key: "general.architecture", type: "string", value: "qwen4exp" },
+          { key: "qwen4exp.block_count", type: "uint32", value: 8 },
+        ],
+        [{ name: "blk.0.attn_q.weight", dims: [64, 64], byteSize: 256 }]
+      )
+    );
+    fs.writeFileSync(mmprojPath, Buffer.from("not-a-real-gguf"));
+
+    const library = scanModelLibrary([root], []);
+    expect(library.models.map((model) => model.name)).not.toContain("mmproj-Qwen4-35B-A3B-BF16");
+    expect(library.models).toHaveLength(1);
+    expect(library.models[0].mmprojPaths).toEqual([path.resolve(mmprojPath)]);
+    expect(library.models[0].isMmprojFile).toBe(false);
+  });
 });

@@ -607,6 +607,7 @@ export function inspectGgufModel(
     (trunkLayerSet.size === 0 &&
       !isSidecarMtpFile &&
       /(^|[-_.\\/])(ngram|engram|ple)([-_.\\/]|$)/i.test(resolvedPrimary));
+  const isMmprojFile = /mmproj/i.test(path.basename(resolvedPrimary));
 
   return {
     id: baseName
@@ -647,6 +648,8 @@ export function inspectGgufModel(
     pleSizeBytes,
     isPleNgramFile,
     pleNgramPaths: [],
+    isMmprojFile,
+    mmprojPaths: [],
     modifiedAt: stat.mtimeMs,
   };
 }

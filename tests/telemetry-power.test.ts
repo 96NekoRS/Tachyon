@@ -61,6 +61,8 @@ function makeTestModel(modelPath: string): GgufModelInfo {
     pleNgramSize: 0,
     pleSizeBytes: 0,
     isPleNgramFile: false,
+    isMmprojFile: false,
+    mmprojPaths: [],
     pleNgramPaths: [],
     modifiedAt: Date.now(),
   };

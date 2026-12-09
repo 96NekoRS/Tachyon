@@ -60,6 +60,7 @@ function previewCommand(
     "--host 127.0.0.1",
     `--port ${cfg.port}`,
     `--alias "${cfg.modelAlias}"`,
+    ...(cfg.mmprojPath ? [`--mmproj "${cfg.mmprojPath}"`] : []),
     "--metrics --slots",
     `-ngl ${cfg.gpuLayers}`,
     `-c ${cfg.ctxSize}`,

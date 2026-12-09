@@ -576,6 +576,7 @@ export function getModelProfile(modelPath: string): {
             ? Math.max(0, parsedConfig.checkpointMinStep)
             : 2048,
         pleNgramPath: parsedConfig.pleNgramPath ?? null,
+        mmprojPath: parsedConfig.mmprojPath ?? null,
         pleOffloadToCpu: parsedConfig.pleOffloadToCpu ?? false,
         lazyMode: parsedConfig.lazyMode ?? "auto",
       },

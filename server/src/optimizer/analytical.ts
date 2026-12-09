@@ -436,6 +436,7 @@ export function computeOptimalSettings(
     ctxCheckpoints,
     checkpointMinStep,
     pleNgramPath: selectedPlePath,
+    mmprojPath: model.mmprojPaths[0] ?? null,
     pleOffloadToCpu,
     lazyMode,
     extraArgs: [],

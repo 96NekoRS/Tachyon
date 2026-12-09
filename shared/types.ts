@@ -238,6 +238,8 @@ export interface GgufModelInfo {
   pleSizeBytes: number;
   isPleNgramFile: boolean;
   pleNgramPaths: string[];
+  isMmprojFile: boolean;
+  mmprojPaths: string[];
   modifiedAt: number;
   savedConfig?: HostLaunchConfig | null;
   savedProfileUpdatedAt?: number | null;
@@ -307,6 +309,7 @@ export interface HostLaunchConfig {
   pleNgramPath: string | null;
   pleOffloadToCpu: boolean;
   lazyMode: LazyMode;
+  mmprojPath: string | null;
   extraArgs: string[];
 }
 

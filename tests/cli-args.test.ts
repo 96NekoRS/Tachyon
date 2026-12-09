@@ -53,6 +53,7 @@ function baseConfig(overrides: Partial<HostLaunchConfig> = {}): HostLaunchConfig
     ctxCheckpoints: 64,
     checkpointMinStep: 2048,
     pleNgramPath: null,
+    mmprojPath: null,
     pleOffloadToCpu: false,
     lazyMode: "auto",
     extraArgs: [],
@@ -208,6 +209,8 @@ describe("llama-server CLI flag generator", () => {
         pleNgramSize: 0,
         pleSizeBytes: 0,
         isPleNgramFile: false,
+        isMmprojFile: false,
+        mmprojPaths: [],
         pleNgramPaths: [],
         modifiedAt: Date.now(),
       }
@@ -259,6 +262,8 @@ describe("llama-server CLI flag generator", () => {
       pleNgramSize: 3,
       pleSizeBytes: 0,
       isPleNgramFile: false,
+      isMmprojFile: false,
+      mmprojPaths: [],
       pleNgramPaths: [ngramFile],
       modifiedAt: Date.now(),
     } satisfies GgufModelInfo;
@@ -281,5 +286,16 @@ describe("llama-server CLI flag generator", () => {
     expect(args[args.indexOf("--lazy-mode") + 1]).toBe("on");
     expect(args).not.toContain("--mlock");
     expect(args).not.toContain("--no-mmap");
+  });
+
+  test("emits --mmproj from the launch config or the model directory fallback", () => {
+    const mmproj = "D:\\models\\qwen4\\mmproj-Qwen4-BF16.gguf";
+    const fromConfig = buildLlamaServerArgs(baseConfig({ mmprojPath: mmproj }));
+    expect(fromConfig[fromConfig.indexOf("--mmproj") + 1]).toBe(mmproj);
+
+    const fromModel = buildLlamaServerArgs(baseConfig({ mmprojPath: null }), {
+      mmprojPaths: [mmproj],
+    } as GgufModelInfo);
+    expect(fromModel[fromModel.indexOf("--mmproj") + 1]).toBe(mmproj);
   });
 });
