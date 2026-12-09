@@ -178,7 +178,7 @@ export function closeDatabaseForTests(): void {
   }
 }
 
-export function getSettings(): AppSettings {
+function readStoredSettings(): AppSettings {
   const database = getDb();
   const defaults = defaultSettings();
   const row = database
@@ -229,7 +229,11 @@ export function getSettings(): AppSettings {
     }
   }
 
-  // Env vars take explicit runtime precedence when provided
+  return merged;
+}
+
+function applyEnvOverrides(settings: AppSettings): AppSettings {
+  const merged = { ...settings };
   const envHostPort = getEnvHostPort();
   if (envHostPort !== null) merged.hostPort = envHostPort;
   const envInternalPort = getEnvInternalPort();
@@ -239,13 +243,16 @@ export function getSettings(): AppSettings {
   } else if (process.env.LLAMA_HOST_API_KEY !== undefined) {
     merged.apiKey = process.env.LLAMA_HOST_API_KEY;
   }
-
   return merged;
+}
+
+export function getSettings(): AppSettings {
+  return applyEnvOverrides(readStoredSettings());
 }
 
 export function updateSettings(patch: Partial<AppSettings>): AppSettings {
   const database = getDb();
-  const current = getSettings();
+  const current = readStoredSettings();
   const next: AppSettings = {
     ...current,
     ...patch,
@@ -298,7 +305,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     )
     .run(JSON.stringify(next));
 
-  return next;
+  return applyEnvOverrides(next);
 }
 
 export function recordRequestUsage(entry: {

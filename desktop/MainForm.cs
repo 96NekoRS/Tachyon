@@ -40,7 +40,7 @@ internal sealed class MainForm : Form
         _showWindowEvent = showWindowEvent;
 
         Text = "Tachyon";
-        Size = new Size(1440, 900);
+        Size = new Size(1920, 1080);
         MinimumSize = new Size(960, 620);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = Color.FromArgb(8, 10, 15);

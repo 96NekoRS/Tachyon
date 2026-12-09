@@ -288,6 +288,66 @@ describe("llama-server CLI flag generator", () => {
     expect(args).not.toContain("--no-mmap");
   });
 
+  test("does not pass another model's n-gram file to a model without PLE", () => {
+    const foreignPle = "D:\\ML\\Strata\\Models\\models\\qwen4-35b-a3b\\ngram\\Qwen4-35B-A3B-ngram-Q8_0.gguf";
+    const gemma = {
+      id: "Gemma-4-E4B",
+      name: "Gemma-4-E4B",
+      path: "D:\\models\\gemma4\\Gemma-4-E4B.gguf",
+      directory: "D:\\models\\gemma4",
+      architecture: "gemma4",
+      isQwen4: false,
+      quantType: "Q4_K_M",
+      fileSizeBytes: 4e9,
+      shardCount: 1,
+      blockCount: 42,
+      contextLength: 131072,
+      embeddingLength: 2048,
+      headCount: 16,
+      headCountKv: 4,
+      headDimK: 128,
+      headDimV: 128,
+      recurrentLayerCount: 0,
+      fullAttentionLayerCount: 42,
+      isMoe: false,
+      expertCount: 0,
+      expertUsedCount: 0,
+      mtpEmbedded: false,
+      nextnPredictLayers: 0,
+      mtpTensorCount: 0,
+      mtpSizeBytes: 0,
+      perLayerAvgBytes: 1e8,
+      moeExpertLayerBytes: 0,
+      nonLayerBytes: 1e8,
+      isSidecarMtpFile: false,
+      sidecarMtpPaths: [],
+      usesPleNgram: false,
+      pleEmbedded: false,
+      pleNgramSize: 0,
+      pleSizeBytes: 0,
+      isPleNgramFile: false,
+      isMmprojFile: false,
+      mmprojPaths: [],
+      pleNgramPaths: [],
+      modifiedAt: Date.now(),
+    } satisfies GgufModelInfo;
+
+    const args = buildLlamaServerArgs(
+      baseConfig({
+        modelPath: gemma.path,
+        pleNgramPath: foreignPle,
+        pleOffloadToCpu: true,
+        lazyMode: "on",
+        mlock: false,
+        noMmap: false,
+      }),
+      gemma
+    );
+    expect(args).not.toContain("--ple");
+    expect(args).not.toContain("-ot");
+    expect(args).not.toContain(foreignPle);
+  });
+
   test("emits --mmproj from the launch config or the model directory fallback", () => {
     const mmproj = "D:\\models\\qwen4\\mmproj-Qwen4-BF16.gguf";
     const fromConfig = buildLlamaServerArgs(baseConfig({ mmprojPath: mmproj }));

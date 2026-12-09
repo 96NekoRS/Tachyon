@@ -139,7 +139,26 @@ function rankNgramFilesForModel(model: GgufModelInfo, ngramFiles: PleNgramFileIn
     return b.modifiedAt - a.modifiedAt;
   });
 
-  return scored.map((s) => s.path);
+  // A shared n-gram library must not be offered to unrelated models.
+  // Local files always qualify. External files qualify only for models that
+  // actually need a PLE table and that share architecture or a name token.
+  return scored
+    .filter((entry) => entry.score >= 100 || (model.usesPleNgram && entry.score >= 70))
+    .map((entry) => entry.path);
+}
+
+/** True when this n-gram file is the model's own table, not another model's. */
+export function isCompatiblePlePath(
+  model: GgufModelInfo | null | undefined,
+  plePath: string | null | undefined
+): boolean {
+  const trimmed = plePath?.trim() || "";
+  if (!trimmed) return false;
+  if (!model) return true;
+  if (isLocalModelNgram(model.directory, trimmed)) return true;
+  if (!(model.usesPleNgram && !model.pleEmbedded)) return false;
+  const resolved = path.resolve(trimmed).toLowerCase();
+  return model.pleNgramPaths.some((candidate) => path.resolve(candidate).toLowerCase() === resolved);
 }
 
 function hydrateProfileWithLocalPle(
@@ -147,6 +166,15 @@ function hydrateProfileWithLocalPle(
   profile: ReturnType<typeof getModelProfile>
 ): HostLaunchConfig | null {
   if (!profile) return null;
+  let config = profile.config;
+  if (config.pleNgramPath && !isCompatiblePlePath(model, config.pleNgramPath)) {
+    config = {
+      ...config,
+      pleNgramPath: null,
+      pleOffloadToCpu: false,
+      lazyMode: config.lazyMode === "on" ? "auto" : config.lazyMode,
+    };
+  }
   const localPle =
     model.pleNgramPaths.find((p) => isLocalModelNgram(model.directory, p)) ?? null;
   const fallbackRequiredPle =
@@ -156,10 +184,10 @@ function hydrateProfileWithLocalPle(
   if (
     preferredPle &&
     (!profile.hasExplicitPleSetting ||
-      (model.usesPleNgram && !model.pleEmbedded && !profile.config.pleNgramPath))
+      (model.usesPleNgram && !model.pleEmbedded && !config.pleNgramPath))
   ) {
     return {
-      ...profile.config,
+      ...config,
       pleNgramPath: preferredPle,
       pleOffloadToCpu: true,
       lazyMode: "on",
@@ -167,7 +195,7 @@ function hydrateProfileWithLocalPle(
       noMmap: false,
     };
   }
-  return profile.config;
+  return config;
 }
 
 export function scanModelLibrary(

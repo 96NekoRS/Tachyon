@@ -23,6 +23,7 @@ import {
   findLocalNgramFiles,
   getSingleModelInfo,
   hydrateModelProfiles,
+  isCompatiblePlePath,
 } from "../gguf/scanner.ts";
 import { computeOptimalSettings } from "../optimizer/analytical.ts";
 import type { BenchmarkAutoTuner, TrialRunner } from "../optimizer/benchmark.ts";
@@ -74,24 +75,39 @@ async function readJson<T>(req: Request): Promise<T> {
   return (await req.json()) as T;
 }
 
+function clearIncompatiblePle(cfg: HostLaunchConfig): HostLaunchConfig {
+  return {
+    ...cfg,
+    pleNgramPath: null,
+    pleOffloadToCpu: false,
+    lazyMode: cfg.lazyMode === "on" ? "auto" : cfg.lazyMode,
+  };
+}
+
 function applyLaunchPleSafeguard(
   cfg: HostLaunchConfig,
   modelInfo: GgufModelInfo | null,
   explicitPleProvided: boolean
 ): HostLaunchConfig {
-  if (cfg.pleNgramPath && cfg.pleNgramPath.trim()) {
-    return cfg;
+  const requested = cfg.pleNgramPath?.trim() || "";
+  const base =
+    requested && modelInfo && !isCompatiblePlePath(modelInfo, requested)
+      ? clearIncompatiblePle(cfg)
+      : cfg;
+  if (base.pleNgramPath && base.pleNgramPath.trim()) {
+    return base;
   }
-  const localFiles = findLocalNgramFiles(path.dirname(cfg.modelPath));
+  const localFiles = findLocalNgramFiles(path.dirname(base.modelPath)).filter((file) =>
+    modelInfo ? isCompatiblePlePath(modelInfo, file) : true
+  );
+  const ranked = modelInfo?.pleNgramPaths.find((file) => isCompatiblePlePath(modelInfo, file)) ?? null;
   const fallbackPle =
     localFiles[0] ??
-    (modelInfo?.usesPleNgram && !modelInfo.pleEmbedded
-      ? modelInfo.pleNgramPaths[0] ?? null
-      : null);
+    (modelInfo?.usesPleNgram && !modelInfo.pleEmbedded ? ranked : null);
   const requiresExternalPle = Boolean(modelInfo?.usesPleNgram && !modelInfo.pleEmbedded);
   if (fallbackPle && (requiresExternalPle || !explicitPleProvided)) {
     return {
-      ...cfg,
+      ...base,
       pleNgramPath: fallbackPle,
       pleOffloadToCpu: true,
       lazyMode: "on",
@@ -99,7 +115,7 @@ function applyLaunchPleSafeguard(
       noMmap: false,
     };
   }
-  return cfg;
+  return base;
 }
 
 function applyLaunchMmprojSafeguard(
