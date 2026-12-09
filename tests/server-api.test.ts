@@ -49,7 +49,7 @@ function writeMinimalQwen4Gguf(targetPath: string) {
   u32(0x46554747);
   u32(3);
   u64(2);
-  u64(3);
+  u64(4);
 
   str("general.architecture");
   u32(8);
@@ -62,6 +62,10 @@ function writeMinimalQwen4Gguf(targetPath: string) {
   str("qwen4exp.nextn_predict_layers");
   u32(4);
   u32(1);
+
+  str("qwen4exp.ple.ngram_size");
+  u32(4);
+  u32(4096);
 
   str("blk.0.attn_q.weight");
   u32(2);

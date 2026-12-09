@@ -20,6 +20,9 @@ import {
 
 let db: Database | null = null;
 let currentDbPath: string | null = null;
+let settingsCache: AppSettings | null = null;
+const REQUEST_LOG_CAP = 200;
+let requestLogsSinceTrim = 0;
 
 const VALID_THINKING_OUTPUT_MODES = new Set<ThinkingOutputMode>([
   "both",
@@ -104,6 +107,8 @@ export function initDatabase(customDataDir?: string): Database {
     db.close();
     db = null;
   }
+  settingsCache = null;
+  requestLogsSinceTrim = 0;
 
   const instance = new Database(targetPath, { create: true });
   instance.exec("PRAGMA journal_mode = WAL;");
@@ -176,9 +181,12 @@ export function closeDatabaseForTests(): void {
     db = null;
     currentDbPath = null;
   }
+  settingsCache = null;
+  requestLogsSinceTrim = 0;
 }
 
 function readStoredSettings(): AppSettings {
+  if (settingsCache) return settingsCache;
   const database = getDb();
   const defaults = defaultSettings();
   const row = database
@@ -229,11 +237,16 @@ function readStoredSettings(): AppSettings {
     }
   }
 
+  settingsCache = merged;
   return merged;
 }
 
 function applyEnvOverrides(settings: AppSettings): AppSettings {
-  const merged = { ...settings };
+  const merged: AppSettings = {
+    ...settings,
+    modelDirs: [...settings.modelDirs],
+    ngramDirs: [...settings.ngramDirs],
+  };
   const envHostPort = getEnvHostPort();
   if (envHostPort !== null) merged.hostPort = envHostPort;
   const envInternalPort = getEnvInternalPort();
@@ -305,6 +318,7 @@ export function updateSettings(patch: Partial<AppSettings>): AppSettings {
     )
     .run(JSON.stringify(next));
 
+  settingsCache = next;
   return applyEnvOverrides(next);
 }
 
@@ -383,12 +397,16 @@ export function recordRequestUsage(entry: {
         entry.status
       );
 
-    database
-      .query(
-        `DELETE FROM request_logs
-         WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT 200)`
-      )
-      .run();
+    requestLogsSinceTrim++;
+    if (requestLogsSinceTrim >= REQUEST_LOG_CAP) {
+      database
+        .query(
+          `DELETE FROM request_logs
+           WHERE id NOT IN (SELECT id FROM request_logs ORDER BY id DESC LIMIT ${REQUEST_LOG_CAP})`
+        )
+        .run();
+      requestLogsSinceTrim = 0;
+    }
   });
 
   tx();
