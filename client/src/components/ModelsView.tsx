@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -160,8 +160,24 @@ function isPathInsideModelNgram(modelDir: string, filePath: string | null | unde
   if (!filePath || !modelDir) return false;
   const normModel = modelDir.replace(/\\/g, "/").toLowerCase().replace(/\/+$/, "");
   const normFile = filePath.replace(/\\/g, "/").toLowerCase();
-  if (!normFile.startsWith(normModel)) return false;
+  if (normFile !== normModel && !normFile.startsWith(`${normModel}/`)) return false;
   return /^\/(ngrams?|engrams?|ple)\//i.test(normFile.slice(normModel.length));
+}
+
+function splitExtraArgs(input: string): string[] {
+  const out: string[] = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  for (const match of input.matchAll(re)) {
+    const token = match[1] ?? match[2] ?? match[3] ?? "";
+    if (token) out.push(token);
+  }
+  return out;
+}
+
+function formatExtraArgs(args: string[]): string {
+  return args
+    .map((arg) => (/\s/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg))
+    .join(" ");
 }
 
 export function ModelsView({
@@ -204,6 +220,8 @@ export function ModelsView({
   const [saveNotice, setSaveNotice] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [showLogs, setShowLogs] = useState(false);
+  const pleRequestSeq = useRef(0);
+  const [extraArgsDraft, setExtraArgsDraft] = useState<string | null>(null);
 
   const copyText = async (key: string, value: string) => {
     try {
@@ -260,13 +278,16 @@ export function ModelsView({
       setOptResult(null);
       return;
     }
-    if (selectedPath !== selectedModel.path) {
-      setSelectedPath(selectedModel.path);
+    const modelPath = selectedModel.path;
+    if (selectedPath !== modelPath) {
+      setSelectedPath(modelPath);
     }
 
+    let cancelled = false;
+    setExtraArgsDraft(null);
     // Populate with active config, saved profile, or run analytical optimizer automatically
     const initialCfg =
-      host?.activeConfig && host.activeConfig.modelPath === selectedModel.path
+      host?.activeConfig && host.activeConfig.modelPath === modelPath
         ? host.activeConfig
         : selectedModel.savedConfig ?? null;
     if (initialCfg) {
@@ -275,7 +296,7 @@ export function ModelsView({
 
     void api
       .optimizeModel({
-        modelPath: selectedModel.path,
+        modelPath,
         goal,
         vramBudgetMode: vramMode,
         headroomMiB,
@@ -288,6 +309,7 @@ export function ModelsView({
           : {}),
       })
       .then((res) => {
+        if (cancelled) return;
         setOptResult(res);
         if (!initialCfg) {
           setConfig(res.config);
@@ -296,6 +318,10 @@ export function ModelsView({
       .catch(() => {
         // ignore
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedModel?.path]);
 
   const runOptimize = async (nextGoal = goal, nextVramMode = vramMode, nextHeadroom = headroomMiB) => {
@@ -324,7 +350,13 @@ export function ModelsView({
     setErrorMsg(null);
     setShowLogs(true);
     try {
-      await api.startHost(config);
+      const started = await api.startHost(config);
+      const active = started.state.activeConfig;
+      if (active) {
+        setConfig((current) =>
+          current && current.modelPath === active.modelPath ? active : current
+        );
+      }
       await onRefreshAll();
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -432,6 +464,7 @@ export function ModelsView({
       noMmap: nextLazy === "on" ? false : config.noMmap,
     };
     setConfig(nextCfg);
+    const seq = ++pleRequestSeq.current;
     try {
       const res = await api.optimizeModel({
         modelPath: selectedModel.path,
@@ -442,6 +475,7 @@ export function ModelsView({
         pleOffloadToCpu: nextCfg.pleOffloadToCpu,
         lazyMode: nextCfg.lazyMode,
       });
+      if (seq !== pleRequestSeq.current) return;
       setOptResult(res);
     } catch {
       // ignore preview error
@@ -1819,16 +1853,14 @@ export function ModelsView({
                       <input
                         type="text"
                         placeholder="e.g. --no-warmup --seed 42"
-                        value={(config.extraArgs ?? []).join(" ")}
-                        onChange={(e) =>
+                        value={extraArgsDraft ?? formatExtraArgs(config.extraArgs ?? [])}
+                        onChange={(e) => {
+                          setExtraArgsDraft(e.target.value);
                           setConfig({
                             ...config,
-                            extraArgs: e.target.value
-                              .split(/\s+/)
-                              .map((s) => s.trim())
-                              .filter(Boolean),
-                          })
-                        }
+                            extraArgs: splitExtraArgs(e.target.value),
+                          });
+                        }}
                         className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 placeholder-slate-500"
                       />
                     </div>

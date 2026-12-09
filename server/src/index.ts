@@ -6,17 +6,19 @@ import type {
   PleNgramFileInfo,
   WsServerEvent,
 } from "../../shared/types.ts";
-import { getAssetsDir, getClientDistDir, PROJECT_ROOT } from "./config.ts";
+import { getAssetsDir, getClientDistDir, getEnvHostPort, getEnvHostname, PROJECT_ROOT } from "./config.ts";
 import { getSettings, initDatabase, updateSettings } from "./db/database.ts";
 import { hydrateModelProfiles, scanModelLibrary } from "./gguf/scanner.ts";
 import { BenchmarkAutoTuner, type TrialRunner } from "./optimizer/benchmark.ts";
 import { createApiHandler } from "./routes/api.ts";
-import { createOpenAiHandler } from "./routes/openai.ts";
+import { checkAuth, createOpenAiHandler } from "./routes/openai.ts";
+import { isContainedPath, isLoopbackAddress } from "./safe-path.ts";
 import { LlamaServerManager } from "./runtime/process.ts";
 import { TelemetryCollector } from "./telemetry/collector.ts";
 
 export interface AppServerOptions {
   port?: number;
+  hostname?: string;
   dataDir?: string;
   modelDirs?: string[];
   ngramDirs?: string[];
@@ -142,15 +144,49 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
   });
 
   const listenPort = options.port ?? settings.hostPort;
-  const distDir = getClientDistDir();
+  const listenHostname = options.hostname ?? getEnvHostname();
+  const distDir = path.resolve(getClientDistDir());
   const assetsDir = getAssetsDir();
 
   const server = Bun.serve({
     port: listenPort,
-    hostname: "0.0.0.0",
+    hostname: listenHostname,
     idleTimeout: 120,
     async fetch(req, srv) {
       const url = new URL(req.url);
+      const localClient = isLoopbackAddress(srv.requestIP(req)?.address);
+      const liveSettings = getSettings();
+      const gated =
+        url.pathname.startsWith("/api/") ||
+        url.pathname.startsWith("/v1/") ||
+        url.pathname === "/v1" ||
+        url.pathname === "/health" ||
+        url.pathname === "/ws/telemetry";
+      if (
+        req.method !== "OPTIONS" &&
+        !localClient &&
+        liveSettings.apiKey.trim() &&
+        gated &&
+        !checkAuth(req, liveSettings)
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Invalid or missing API key.",
+              type: "authentication_error",
+              param: null,
+              code: "invalid_api_key",
+            },
+          }),
+          {
+            status: 401,
+            headers: {
+              "Content-Type": "application/json",
+              "Access-Control-Allow-Origin": "*",
+            },
+          }
+        );
+      }
 
       // WebSocket upgrade for live telemetry & control events
       if (url.pathname === "/ws/telemetry") {
@@ -208,7 +244,7 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
         const rel = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
         const candidate = path.resolve(distDir, rel);
         if (
-          candidate.startsWith(distDir) &&
+          isContainedPath(distDir, candidate) &&
           fs.existsSync(candidate) &&
           fs.statSync(candidate).isFile()
         ) {
@@ -254,9 +290,12 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
     },
   });
 
+  const boundPort = server.port ?? listenPort;
+  const advertisedHost =
+    listenHostname === "0.0.0.0" || listenHostname === "::" ? "127.0.0.1" : listenHostname;
   return {
-    port: server.port ?? listenPort,
-    url: `http://127.0.0.1:${server.port ?? listenPort}`,
+    port: boundPort,
+    url: `http://${advertisedHost}:${boundPort}`,
     hostManager,
     telemetry,
     benchmarkTuner,
@@ -270,7 +309,20 @@ export function createAppServer(options: AppServerOptions = {}): AppServerInstan
 }
 
 if (import.meta.main) {
-  const app = createAppServer();
+  let app: ReturnType<typeof createAppServer>;
+  try {
+    app = createAppServer();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "EADDRINUSE") {
+      const port = getEnvHostPort() ?? 8080;
+      console.error(
+        `[tachyon] Failed to start: port ${port} is already in use. Stop the other Tachyon process, or set TACHYON_PORT to a free port.`
+      );
+      process.exit(1);
+    }
+    throw err;
+  }
   console.log(`[tachyon] Listening on ${app.url}`);
   console.log(`[tachyon] OpenAI API available at ${app.url}/v1`);
 

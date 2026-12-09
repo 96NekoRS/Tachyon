@@ -30,7 +30,7 @@ export function App() {
         />
 
         <main className="flex-1 overflow-y-auto p-5">
-          {activeTab === "monitor" && (
+          <div className={activeTab === "monitor" ? undefined : "hidden"}>
             <MonitorView
               samples={store.samples}
               latest={store.latest}
@@ -38,9 +38,9 @@ export function App() {
               totals={store.totals}
               cuda={store.status?.cuda ?? null}
             />
-          )}
+          </div>
 
-          {activeTab === "models" && (
+          <div className={activeTab === "models" ? undefined : "hidden"}>
             <ModelsView
               models={store.models}
               ngramFiles={store.ngramFiles}
@@ -52,16 +52,16 @@ export function App() {
               onRefreshModels={store.refreshModels}
               onRefreshAll={store.refreshAll}
             />
-          )}
+          </div>
 
-          {activeTab === "playground" && (
+          <div className={activeTab === "playground" ? undefined : "hidden"}>
             <PlaygroundView
               host={store.status?.host ?? null}
               settings={store.status?.settings ?? null}
             />
-          )}
+          </div>
 
-          {activeTab === "runtime" && (
+          <div className={activeTab === "runtime" ? undefined : "hidden"}>
             <RuntimeView
               cuda={store.status?.cuda ?? null}
               runtime={store.status?.runtime ?? null}
@@ -69,7 +69,7 @@ export function App() {
               downloads={store.downloads}
               onRefreshAll={store.refreshAll}
             />
-          )}
+          </div>
         </main>
       </div>
     </div>

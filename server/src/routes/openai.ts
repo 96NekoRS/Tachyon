@@ -69,7 +69,7 @@ function jsonOk(data: unknown, status = 200): Response {
   });
 }
 
-function checkAuth(req: Request, settings: AppSettings): boolean {
+export function checkAuth(req: Request, settings: AppSettings): boolean {
   const configured = settings.apiKey.trim();
   if (!configured) return true;
   const auth = req.headers.get("authorization") || "";
@@ -295,6 +295,72 @@ function readReasoningField(obj: Record<string, unknown>): string | null {
     return obj.reasoning;
   }
   return null;
+}
+
+export interface UsageAccounting {
+  promptTokens: number;
+  completionTokens: number;
+  totalTokens: number;
+  cachedTokens: number;
+}
+
+/**
+ * OpenAI `prompt_tokens` already includes cached prompt tokens.
+ * Anthropic `input_tokens` does not, so cache reads are added only in that case.
+ */
+export function readUsageAccounting(
+  usage:
+    | {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+        total_tokens?: number;
+        input_tokens?: number;
+        output_tokens?: number;
+        cache_read_input_tokens?: number;
+        prompt_tokens_details?: { cached_tokens?: number };
+        input_tokens_details?: { cached_tokens?: number };
+      }
+    | undefined,
+  timings?: {
+    predicted_n?: number;
+    prompt_n?: number;
+    cache_n?: number;
+  }
+): UsageAccounting {
+  const cachedTokens = Math.max(
+    0,
+    Math.round(
+      usage?.prompt_tokens_details?.cached_tokens ??
+        usage?.input_tokens_details?.cached_tokens ??
+        usage?.cache_read_input_tokens ??
+        timings?.cache_n ??
+        0
+    )
+  );
+
+  let promptTokens = 0;
+  if (typeof usage?.prompt_tokens === "number") {
+    promptTokens = usage.prompt_tokens;
+  } else if (typeof usage?.input_tokens === "number") {
+    const cacheRead =
+      typeof usage.cache_read_input_tokens === "number"
+        ? Math.max(0, Math.round(usage.cache_read_input_tokens))
+        : 0;
+    promptTokens = usage.input_tokens + cacheRead;
+  } else if (typeof timings?.prompt_n === "number") {
+    promptTokens = timings.prompt_n;
+  }
+
+  const completionTokens =
+    usage?.completion_tokens ?? usage?.output_tokens ?? timings?.predicted_n ?? 0;
+  const totalTokens = usage?.total_tokens ?? promptTokens + completionTokens;
+
+  return {
+    promptTokens: Math.max(0, Math.round(promptTokens)),
+    completionTokens: Math.max(0, Math.round(completionTokens)),
+    totalTokens: Math.max(0, Math.round(totalTokens)),
+    cachedTokens,
+  };
 }
 
 /**
@@ -580,7 +646,8 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
         pathname === "/v1/completions" ||
         pathname === "/v1/embeddings" ||
         pathname === "/v1/responses" ||
-        pathname === "/v1/messages");
+        pathname === "/v1/messages" ||
+        pathname === "/v1/messages/count_tokens");
 
     if (!supportedPost) {
       return jsonError(404, `Unknown OpenAI endpoint: ${req.method} ${pathname}`);
@@ -789,26 +856,11 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
             cache_n?: number;
           };
         } & Record<string, unknown>;
-        const usageCached =
-          json.usage?.prompt_tokens_details?.cached_tokens ??
-          json.usage?.input_tokens_details?.cached_tokens ??
-          json.usage?.cache_read_input_tokens;
-        cachedTokens = Math.max(
-          0,
-          Math.round(usageCached ?? json.timings?.cache_n ?? 0)
-        );
-        if (
-          json.usage?.input_tokens !== undefined &&
-          json.usage?.cache_read_input_tokens !== undefined
-        ) {
-          promptTokens = json.usage.input_tokens + cachedTokens;
-        } else {
-          promptTokens =
-            json.usage?.prompt_tokens ?? json.usage?.input_tokens ?? json.timings?.prompt_n ?? 0;
-        }
-        completionTokens =
-          json.usage?.completion_tokens ?? json.usage?.output_tokens ?? json.timings?.predicted_n ?? 0;
-        totalTokens = json.usage?.total_tokens ?? promptTokens + completionTokens;
+        const accounted = readUsageAccounting(json.usage, json.timings);
+        promptTokens = accounted.promptTokens;
+        completionTokens = accounted.completionTokens;
+        totalTokens = accounted.totalTokens;
+        cachedTokens = accounted.cachedTokens;
         if (json.timings?.predicted_per_second) {
           tokensPerSec = json.timings.predicted_per_second;
         } else if (completionTokens > 0 && durationMs > 0) {
@@ -955,23 +1007,11 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
           }
         | undefined;
       if (usage) {
-        const msgCache =
-          usage.prompt_tokens_details?.cached_tokens ??
-          usage.input_tokens_details?.cached_tokens ??
-          usage.cache_read_input_tokens;
-        if (typeof msgCache === "number") {
-          cachedTokens = Math.max(0, Math.round(msgCache));
-        }
-        if (usage.prompt_tokens !== undefined) promptTokens = usage.prompt_tokens;
-        if (usage.input_tokens !== undefined) {
-          promptTokens =
-            usage.cache_read_input_tokens !== undefined
-              ? usage.input_tokens + Math.max(0, Math.round(usage.cache_read_input_tokens))
-              : usage.input_tokens;
-        }
-        if (usage.completion_tokens !== undefined) completionTokens = usage.completion_tokens;
-        if (usage.output_tokens !== undefined) completionTokens = usage.output_tokens;
-        if (usage.total_tokens !== undefined) totalTokens = usage.total_tokens;
+        const accounted = readUsageAccounting(usage, undefined);
+        promptTokens = accounted.promptTokens;
+        completionTokens = accounted.completionTokens;
+        if (usage.total_tokens !== undefined) totalTokens = accounted.totalTokens;
+        cachedTokens = accounted.cachedTokens;
       }
 
       const timings = obj.timings as
@@ -1049,19 +1089,24 @@ export function createOpenAiHandler(deps: OpenAiRouterDeps) {
 
     const tap = new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
-        if (!chatTransformer) {
-          // Zero-buffer byte pass-through for non-/v1/chat/completions streams
-          controller.enqueue(chunk);
-        }
-        carry += decoder.decode(chunk, { stream: true });
-        let nlIdx: number;
-        while ((nlIdx = carry.indexOf("\n")) !== -1) {
-          const rawLine = carry.slice(0, nlIdx);
-          carry = carry.slice(nlIdx + 1);
-          const hasCr = rawLine.endsWith("\r");
-          const line = hasCr ? rawLine.slice(0, -1) : rawLine;
-          const eol = hasCr ? "\r\n" : "\n";
-          handleSseLine(line, eol, chatTransformer ? controller : null);
+        try {
+          if (!chatTransformer) {
+            // Zero-buffer byte pass-through for non-/v1/chat/completions streams
+            controller.enqueue(chunk);
+          }
+          carry += decoder.decode(chunk, { stream: true });
+          let nlIdx: number;
+          while ((nlIdx = carry.indexOf("\n")) !== -1) {
+            const rawLine = carry.slice(0, nlIdx);
+            carry = carry.slice(nlIdx + 1);
+            const hasCr = rawLine.endsWith("\r");
+            const line = hasCr ? rawLine.slice(0, -1) : rawLine;
+            const eol = hasCr ? "\r\n" : "\n";
+            handleSseLine(line, eol, chatTransformer ? controller : null);
+          }
+        } catch (err) {
+          finalize(499);
+          throw err;
         }
       },
       flush(controller) {

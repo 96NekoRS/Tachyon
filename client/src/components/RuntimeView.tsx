@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -54,6 +54,7 @@ export function RuntimeView({
   const [newNgramDir, setNewNgramDir] = useState("");
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const hydratedSettingsKey = useRef<string | null>(null);
 
   useEffect(() => {
     setLiveCuda(cuda);
@@ -64,15 +65,25 @@ export function RuntimeView({
   }, [runtime]);
 
   useEffect(() => {
-    if (settings) {
-      setCustomPath(settings.customLlamaServerPath ?? "");
-      setApiKey(settings.apiKey ?? "");
-      setThinkingOutputMode(settings.thinkingOutputMode ?? "both");
-      setCompressionMode(settings.contextCompressionMode ?? "hybrid");
-      setTriggerPct(settings.contextTriggerPct ?? 85);
-      setTargetPct(settings.contextTargetPct ?? 65);
-      setPreserveRecentMessages(settings.contextPreserveRecentMessages ?? 8);
-    }
+    if (!settings) return;
+    const key = JSON.stringify({
+      customLlamaServerPath: settings.customLlamaServerPath ?? "",
+      apiKey: settings.apiKey ?? "",
+      thinkingOutputMode: settings.thinkingOutputMode ?? "both",
+      contextCompressionMode: settings.contextCompressionMode ?? "hybrid",
+      contextTriggerPct: settings.contextTriggerPct ?? 85,
+      contextTargetPct: settings.contextTargetPct ?? 65,
+      contextPreserveRecentMessages: settings.contextPreserveRecentMessages ?? 8,
+    });
+    if (hydratedSettingsKey.current === key) return;
+    hydratedSettingsKey.current = key;
+    setCustomPath(settings.customLlamaServerPath ?? "");
+    setApiKey(settings.apiKey ?? "");
+    setThinkingOutputMode(settings.thinkingOutputMode ?? "both");
+    setCompressionMode(settings.contextCompressionMode ?? "hybrid");
+    setTriggerPct(settings.contextTriggerPct ?? 85);
+    setTargetPct(settings.contextTargetPct ?? 65);
+    setPreserveRecentMessages(settings.contextPreserveRecentMessages ?? 8);
   }, [settings]);
 
   const probeCuda = async () => {

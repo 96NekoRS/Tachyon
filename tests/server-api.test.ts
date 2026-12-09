@@ -16,6 +16,7 @@ import {
   closeDatabaseForTests,
   getModelProfile,
   initDatabase,
+  saveModelProfile,
 } from "../server/src/db/database.ts";
 import { createAppServer, type AppServerInstance } from "../server/src/index.ts";
 
@@ -254,6 +255,9 @@ beforeAll(() => {
           timings: { predicted_per_second: 120.0 },
         });
       }
+      if (url.pathname === "/v1/messages/count_tokens") {
+        return Response.json({ input_tokens: 9 });
+      }
       if (url.pathname === "/v1/messages") {
         const body = (await req.json()) as { model?: string };
         return Response.json({
@@ -396,6 +400,12 @@ describe("Tachyon OpenAI API & Control Plane", () => {
       headers: { Authorization: "Bearer secret-key-123" },
     });
     expect(allowed.status).toBe(200);
+
+    // Loopback control plane stays usable so the local UI can load settings.
+    const localStatus = await fetch(`${appServer!.url}/api/status`);
+    expect(localStatus.status).toBe(200);
+    const localJson = (await localStatus.json()) as HostStatusResponse;
+    expect(localJson.settings.apiKey).toBe("secret-key-123");
 
     // Clear API key
     await fetch(`${appServer!.url}/api/settings`, {
@@ -813,6 +823,15 @@ describe("Tachyon OpenAI API & Control Plane", () => {
     expect(msgJson.type).toBe("message");
     expect(msgJson.content[0]).toEqual({ type: "thinking", thinking: "Step 1" });
 
+    const countRes = await fetch(`${appServer!.url}/v1/messages/count_tokens`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "Qwen4-Test-Q4_K_M", messages: [{ role: "user", content: "Hi" }] }),
+    });
+    expect(countRes.status).toBe(200);
+    const countJson = (await countRes.json()) as { input_tokens: number };
+    expect(countJson.input_tokens).toBe(9);
+
     // Restore default "both" mode
     await fetch(`${appServer!.url}/api/settings`, {
       method: "PUT",
@@ -962,5 +981,22 @@ describe("Tachyon OpenAI API & Control Plane", () => {
         contextPreserveRecentMessages: 8,
       }),
     });
+  });
+
+  test("reloads a saved profile when only the Windows drive-letter case differs", async () => {
+    if (process.platform !== "win32") return;
+    const modelsRes = await fetch(`${appServer!.url}/api/models`);
+    const modelsJson = (await modelsRes.json()) as { models: GgufModelInfo[] };
+    const saved = modelsJson.models[0]?.savedConfig;
+    if (!saved) return;
+
+    const alias = `case-fold-${Date.now()}`;
+    saveModelProfile(modelFilePath, { ...saved, modelAlias: alias });
+    const flipped = modelFilePath.replace(/^([A-Za-z]):/, (_m, drive: string) =>
+      `${drive.toLowerCase() === drive ? drive.toUpperCase() : drive.toLowerCase()}:`
+    );
+    expect(flipped.toLowerCase()).toBe(modelFilePath.toLowerCase());
+    expect(getModelProfile(flipped)?.config.modelAlias).toBe(alias);
+    saveModelProfile(modelFilePath, saved);
   });
 });

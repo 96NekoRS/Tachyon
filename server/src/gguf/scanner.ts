@@ -346,5 +346,10 @@ export function getSingleModelInfo(
 
   const dir = path.dirname(resolved);
   const allInDir = scanModelDirectories([dir], ngramDirs);
-  return allInDir.find((m) => m.path === resolved) ?? inspectGgufModel(resolved);
+  const matched = allInDir.find((m) => m.path === resolved);
+  if (matched) return matched;
+
+  const inspected = inspectGgufModel(resolved);
+  if (inspected.isPleNgramFile || inspected.isSidecarMtpFile) return null;
+  return inspected;
 }

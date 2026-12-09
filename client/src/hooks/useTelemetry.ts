@@ -136,7 +136,10 @@ export function useTelemetry(): TelemetryStore {
                 promptTokens: sample.llm.lifetimePromptTokens,
                 completionTokens: sample.llm.lifetimeCompletionTokens,
                 totalTokens: sample.llm.lifetimeTotalTokens,
+                cachedTokens: sample.llm.lifetimeCachedTokens,
                 totalRequests: sample.llm.totalRequests,
+                contextCompressions: sample.llm.contextCompressions,
+                compressedTokensSaved: sample.llm.compressedTokensSaved,
               }));
               break;
             }

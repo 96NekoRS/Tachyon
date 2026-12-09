@@ -46,6 +46,13 @@ export function getEnvHostPort(): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+/** Public bind address. Defaults to loopback so the control plane is not exposed on the LAN. */
+export function getEnvHostname(): string {
+  const raw = process.env.TACHYON_HOST ?? process.env.LLAMA_HOST_HOST;
+  const host = raw?.trim();
+  return host ? host : "127.0.0.1";
+}
+
 export function getEnvInternalPort(): number | null {
   const raw = process.env.TACHYON_INTERNAL_PORT ?? process.env.LLAMA_SERVER_PORT;
   if (!raw) return null;

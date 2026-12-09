@@ -196,8 +196,9 @@ All `TACHYON_*` variables fall back automatically to legacy `LLAMA_HOST_*` names
 | Variable | Legacy Fallback | Default | Description |
 | --- | --- | --- | --- |
 | `TACHYON_PORT` | `LLAMA_HOST_PORT` | `8080` | Public HTTP + WebSocket port for gateway and UI |
+| `TACHYON_HOST` | `LLAMA_HOST_HOST` | `127.0.0.1` | Bind address. Set to `0.0.0.0` only when another machine must connect |
 | `TACHYON_INTERNAL_PORT` | `LLAMA_SERVER_PORT` | `8081` | Internal loopback port used by managed `llama-server` |
-| `TACHYON_API_KEY` | `LLAMA_HOST_API_KEY` | `""` | Optional Bearer / `x-api-key` secret for `/v1/*` endpoints |
+| `TACHYON_API_KEY` | `LLAMA_HOST_API_KEY` | `""` | Optional Bearer / `x-api-key` secret for `/v1/*`. When set, non-loopback clients must also send it for `/api/*`, `/health`, and the telemetry WebSocket |
 | `TACHYON_DATA_DIR` | `LLAMA_HOST_DATA_DIR` | `./data` | SQLite database, crash logs, and WebView2 profile folder |
 | `TACHYON_RUNTIME_DIR` | `LLAMA_HOST_RUNTIME_DIR` | `./runtime/llama-cpp` | Managed `llama-server` & CUDA 13 DLL installation path |
 | `TACHYON_MODELS_DIR` | `LLAMA_HOST_MODELS_DIR` | `./models` | Default GGUF model scan directory |

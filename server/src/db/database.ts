@@ -463,6 +463,23 @@ export function getRecentRequests(limit = 50): RequestLogEntry[] {
   }));
 }
 
+interface ProfileRow {
+  model_path: string;
+  config_json: string;
+  benchmark_json: string | null;
+  updated_at: number;
+}
+
+function findProfileRow(database: Database, modelPath: string): ProfileRow | null {
+  const normalized = path.resolve(modelPath);
+  const sql =
+    "SELECT model_path, config_json, benchmark_json, updated_at FROM model_profiles WHERE model_path = ?";
+  const exact = database.query(sql).get(normalized) as ProfileRow | null;
+  if (exact) return exact;
+  if (process.platform !== "win32") return null;
+  return (database.query(`${sql} COLLATE NOCASE`).get(normalized) as ProfileRow | null) ?? null;
+}
+
 export function saveModelProfile(
   modelPath: string,
   config: HostLaunchConfig,
@@ -474,7 +491,9 @@ export function saveModelProfile(
 } {
   const database = getDb();
   const normalized = path.resolve(modelPath);
-  const existing = getModelProfile(normalized);
+  const existingRow = findProfileRow(database, normalized);
+  const storedPath = existingRow?.model_path ?? normalized;
+  const existing = getModelProfile(storedPath);
   const finalBenchmark =
     benchmarkResults !== undefined ? benchmarkResults ?? null : existing?.benchmark ?? null;
   const benchJson = finalBenchmark ? JSON.stringify(finalBenchmark) : null;
@@ -489,7 +508,7 @@ export function saveModelProfile(
          benchmark_json = excluded.benchmark_json,
          updated_at = excluded.updated_at`
     )
-    .run(normalized, JSON.stringify(config), benchJson, updatedAt);
+    .run(storedPath, JSON.stringify(config), benchJson, updatedAt);
 
   return { config, benchmark: finalBenchmark, updatedAt };
 }
@@ -497,9 +516,12 @@ export function saveModelProfile(
 export function deleteModelProfile(modelPath: string): boolean {
   const database = getDb();
   const normalized = path.resolve(modelPath);
-  const res = database
-    .query("DELETE FROM model_profiles WHERE model_path = ?")
-    .run(normalized);
+  const res =
+    process.platform === "win32"
+      ? database
+          .query("DELETE FROM model_profiles WHERE model_path = ? COLLATE NOCASE")
+          .run(normalized)
+      : database.query("DELETE FROM model_profiles WHERE model_path = ?").run(normalized);
   return res.changes > 0;
 }
 
@@ -510,14 +532,7 @@ export function getModelProfile(modelPath: string): {
   hasExplicitPleSetting: boolean;
 } | null {
   const database = getDb();
-  const normalized = path.resolve(modelPath);
-  const row = database
-    .query("SELECT config_json, benchmark_json, updated_at FROM model_profiles WHERE model_path = ?")
-    .get(normalized) as {
-    config_json: string;
-    benchmark_json: string | null;
-    updated_at: number;
-  } | null;
+  const row = findProfileRow(database, modelPath);
 
   if (!row) return null;
   try {

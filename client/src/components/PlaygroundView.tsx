@@ -103,7 +103,13 @@ export function PlaygroundView({
         headers,
         body: JSON.stringify({
           model: activeModelId,
-          messages: nextMessages.map((m) => ({ role: m.role, content: m.content })),
+          messages: nextMessages.map((m) => ({
+            role: m.role,
+            content: m.content,
+            ...(m.role === "assistant" && m.reasoning
+              ? { reasoning_content: m.reasoning }
+              : {}),
+          })),
           temperature,
           max_tokens: maxTokens,
           stream: true,

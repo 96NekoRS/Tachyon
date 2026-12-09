@@ -257,6 +257,7 @@ export class TelemetryCollector {
   private sessionCpuEnergyWh = 0;
   private sessionTotalEnergyWh = 0;
   private lastSampleAt = Date.now();
+  private sampleInFlight = false;
 
   // LLM throughput & session counters
   private prevProm: ParsedPrometheusMetrics | null = null;
@@ -583,8 +584,17 @@ export class TelemetryCollector {
 
       let totalWatts = 0;
       let measuredCount = 0;
+      const seenRealPaths = new Set<string>();
 
       for (const pkgDir of uniquePkgDirs) {
+        let realPkgDir = pkgDir;
+        try {
+          realPkgDir = fs.realpathSync(pkgDir);
+        } catch {
+          // keep the original path when realpath is unavailable
+        }
+        if (seenRealPaths.has(realPkgDir)) continue;
+        seenRealPaths.add(realPkgDir);
         const energyPath = path.join(pkgDir, "energy_uj");
         if (!fs.existsSync(energyPath)) continue;
         const uj = Number.parseFloat(fs.readFileSync(energyPath, "utf8").trim());
@@ -649,6 +659,16 @@ export class TelemetryCollector {
   }
 
   private async collectSample(): Promise<void> {
+    if (this.sampleInFlight) return;
+    this.sampleInFlight = true;
+    try {
+      await this.collectSampleUnlocked();
+    } finally {
+      this.sampleInFlight = false;
+    }
+  }
+
+  private async collectSampleUnlocked(): Promise<void> {
     const now = Date.now();
     const dtSec = Math.max(0.1, Math.min(5, (now - this.lastSampleAt) / 1000));
     this.lastSampleAt = now;
