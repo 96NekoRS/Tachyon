@@ -105,6 +105,8 @@ function extractTextFromContent(content: unknown): { text: string; imageCount: n
           parts.push(typeof part.text === "string" ? part.text : "");
         } else if (type === "image_url" || type === "input_image" || type === "image") {
           imageCount += 1;
+        } else if (type === "video_url" || type === "input_video" || type === "video") {
+          imageCount += 8;
         } else {
           parts.push(JSON.stringify(part));
         }
@@ -121,7 +123,14 @@ function extractTextFromContent(content: unknown): { text: string; imageCount: n
 function isPreservedMediaPart(part: unknown): boolean {
   if (!isPlainObject(part)) return false;
   const type = typeof part.type === "string" ? part.type : "";
-  return type === "image_url" || type === "input_image" || type === "image";
+  return (
+    type === "image_url" ||
+    type === "input_image" ||
+    type === "image" ||
+    type === "video_url" ||
+    type === "input_video" ||
+    type === "video"
+  );
 }
 
 function writeTextToContent(msg: ChatMessage, text: string): ChatMessage {

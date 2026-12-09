@@ -7,6 +7,7 @@ import {
   Copy,
   FileText,
   Paperclip,
+  Video,
   Send,
   Square,
   Trash2,
@@ -16,12 +17,14 @@ import type { AppSettings, HostProcessState } from "@shared/types.ts";
 import { formatBytes } from "../lib/api.ts";
 
 const MAX_FILES = 8;
-const MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 80 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 64 * 1024 * 1024;
 const MAX_TEXT_BYTES = 1_500_000;
 const MAX_TEXT_CHARS = 120_000;
 
 const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+const VIDEO_EXT = new Set(["mp4", "webm", "mov", "mkv", "avi", "m4v", "mpeg", "mpg"]);
 const TEXT_EXT = new Set([
   "txt", "md", "markdown", "json", "jsonl", "csv", "tsv", "yaml", "yml", "xml",
   "html", "css", "js", "jsx", "mjs", "cjs", "ts", "tsx", "py", "rs", "go", "java",
@@ -31,14 +34,15 @@ const TEXT_EXT = new Set([
 
 type ContentPart =
   | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } };
+  | { type: "image_url"; image_url: { url: string } }
+  | { type: "video_url"; video_url: { url: string } };
 
 interface PlaygroundFile {
   id: string;
   name: string;
   mediaType: string;
   size: number;
-  kind: "image" | "text";
+  kind: "image" | "text" | "video";
   text?: string;
   dataUrl?: string;
 }
@@ -87,6 +91,20 @@ async function looksLikeText(file: File): Promise<boolean> {
 async function fileFromBrowserFile(file: File): Promise<PlaygroundFile> {
   const ext = fileExtension(file.name);
   const isImage = IMAGE_EXT.has(ext) || file.type.startsWith("image/");
+  const isVideo = VIDEO_EXT.has(ext) || file.type.startsWith("video/");
+  if (isVideo) {
+    if (file.size > MAX_VIDEO_BYTES) {
+      throw new Error(`${file.name} is larger than ${formatBytes(MAX_VIDEO_BYTES)}.`);
+    }
+    return {
+      id: crypto.randomUUID(),
+      name: file.name,
+      mediaType: file.type.startsWith("video/") ? file.type : `video/${ext === "mov" ? "quicktime" : ext || "mp4"}`,
+      size: file.size,
+      kind: "video",
+      dataUrl: await readAsDataUrl(file),
+    };
+  }
   if (isImage) {
     if (file.size > MAX_IMAGE_BYTES) {
       throw new Error(`${file.name} is larger than ${formatBytes(MAX_IMAGE_BYTES)}.`);
@@ -103,7 +121,7 @@ async function fileFromBrowserFile(file: File): Promise<PlaygroundFile> {
 
   const knownText = TEXT_EXT.has(ext) || file.type.startsWith("text/") || file.type === "application/json";
   if (!knownText && !(await looksLikeText(file))) {
-    throw new Error(`${file.name} is not a text or image file.`);
+    throw new Error(`${file.name} is not a text, image, or video file.`);
   }
   if (file.size > MAX_TEXT_BYTES) {
     throw new Error(`${file.name} is larger than ${formatBytes(MAX_TEXT_BYTES)}.`);
@@ -131,12 +149,18 @@ function buildApiContent(text: string, files: PlaygroundFile[]): string | Conten
     }
   }
   const combined = textBlocks.join("\n\n");
-  const images = files.filter((file) => file.kind === "image" && file.dataUrl);
-  if (images.length === 0) return combined;
+  const media = files.filter(
+    (file) => (file.kind === "image" || file.kind === "video") && file.dataUrl
+  );
+  if (media.length === 0) return combined;
   const parts: ContentPart[] = [];
   if (combined) parts.push({ type: "text", text: combined });
-  for (const image of images) {
-    parts.push({ type: "image_url", image_url: { url: image.dataUrl! } });
+  for (const file of media) {
+    if (file.kind === "video") {
+      parts.push({ type: "video_url", video_url: { url: file.dataUrl! } });
+    } else {
+      parts.push({ type: "image_url", image_url: { url: file.dataUrl! } });
+    }
   }
   return parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
 }
@@ -395,7 +419,7 @@ export function PlaygroundView({
           <h1 className="text-lg font-semibold text-white">OpenAI API Chat Playground</h1>
           <p className="text-xs text-slate-400">
             Streaming directly through <code className="text-pink-300">/v1/chat/completions</code>.
-            Attach text files or images with the paperclip, paste, or drag and drop.
+            Attach text files, images, or video with the paperclip, paste, or drag and drop.
           </p>
         </div>
 
@@ -514,7 +538,7 @@ export function PlaygroundView({
                 : "No model is currently running — launch one in Models & Tuner"}
             </p>
             <p className="mt-1">
-              Drop text files or images here. Their contents are sent with the next message.
+              Drop text files, images, or video here. They are sent with the next message.
             </p>
           </div>
         ) : (
@@ -571,6 +595,12 @@ export function PlaygroundView({
                               alt=""
                               className="h-10 w-10 rounded object-cover"
                             />
+                          ) : file.kind === "video" && file.dataUrl ? (
+                            <video
+                              src={file.dataUrl}
+                              className="h-10 w-10 rounded object-cover"
+                              muted
+                            />
                           ) : (
                             <FileText className="h-3.5 w-3.5 shrink-0 opacity-70" />
                           )}
@@ -617,6 +647,8 @@ export function PlaygroundView({
               >
                 {file.kind === "image" && file.dataUrl ? (
                   <img src={file.dataUrl} alt="" className="h-8 w-8 rounded object-cover" />
+                ) : file.kind === "video" ? (
+                  <Video className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 ) : (
                   <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                 )}
@@ -650,7 +682,7 @@ export function PlaygroundView({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={streaming}
-            title="Attach text files or images"
+            title="Attach text files, images, or video"
             className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
           >
             <Paperclip className="h-4 w-4" />

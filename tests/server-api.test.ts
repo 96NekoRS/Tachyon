@@ -1075,5 +1075,37 @@ describe("Tachyon OpenAI API & Control Plane", () => {
     expect(textOnly.status).toBe(200);
     const textContent = (lastUpstreamChatBody?.messages as Array<{ content: unknown }>)[0].content;
     expect(textContent).toBe('<file name="plain.txt">\nline one\n</file>');
+
+    const video = await fetch(`${appServer!.url}/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Qwen4-Test-Q4_K_M",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "What is in this clip?" },
+              {
+                type: "file",
+                file: {
+                  filename: "snatchr_x_2128246744014352562.mp4",
+                  file_data: "data:video/mp4;base64,AAAA",
+                },
+              },
+            ],
+          },
+        ],
+        stream: false,
+      }),
+    });
+    expect(video.status).toBe(200);
+    const videoContent = (lastUpstreamChatBody?.messages as Array<{ content: unknown }>)[0]
+      .content as Array<{ type: string; text?: string; video_url?: { url: string } }>;
+    expect(videoContent[0].text).toBe("What is in this clip?");
+    expect(videoContent[1]).toEqual({
+      type: "video_url",
+      video_url: { url: "data:video/mp4;base64,AAAA" },
+    });
   });
 });

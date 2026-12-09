@@ -41,11 +41,19 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 
 const MAX_INLINED_FILE_CHARS = 120_000;
 const MAX_IMAGE_URL_CHARS = 12_000_000;
+const MAX_VIDEO_URL_CHARS = 96_000_000;
 
 interface NormalizedImagePart {
   type: "image_url";
   image_url: { url: string };
 }
+
+interface NormalizedVideoPart {
+  type: "video_url";
+  video_url: { url: string };
+}
+
+type NormalizedMediaPart = NormalizedImagePart | NormalizedVideoPart;
 
 function safeFileName(name: unknown): string {
   const raw = typeof name === "string" && name.trim() ? name.trim() : "file";
@@ -64,6 +72,14 @@ function parseDataUrl(url: string): { mediaType: string; payload: string; base64
 
 function isImageMedia(mediaType: string): boolean {
   return mediaType.toLowerCase().startsWith("image/");
+}
+
+function isVideoMedia(mediaType: string): boolean {
+  return mediaType.toLowerCase().startsWith("video/");
+}
+
+function isVideoName(name: string): boolean {
+  return /\.(mp4|webm|mov|mkv|avi|m4v|mpeg|mpg)$/i.test(name);
 }
 
 function isTextMedia(mediaType: string): boolean {
@@ -109,17 +125,28 @@ function imagePartFromUrl(url: string): NormalizedImagePart | { note: string } {
   return { type: "image_url", image_url: { url } };
 }
 
+function videoPartFromUrl(url: string): NormalizedVideoPart | { note: string } {
+  if (url.length > MAX_VIDEO_URL_CHARS) {
+    return { note: "[Video omitted: larger than the 64 MB API attachment limit]" };
+  }
+  return { type: "video_url", video_url: { url } };
+}
+
 function payloadToParts(
   raw: string,
   mediaType: string | undefined,
   filename: string
-): Array<string | NormalizedImagePart> {
+): Array<string | NormalizedMediaPart> {
   const type = (mediaType || "").toLowerCase();
   const data = parseDataUrl(raw);
   if (data) {
     if (isImageMedia(data.mediaType)) {
       const image = imagePartFromUrl(raw);
       return "note" in image ? [image.note] : [image];
+    }
+    if (isVideoMedia(data.mediaType) || isVideoName(filename)) {
+      const video = videoPartFromUrl(raw);
+      return "note" in video ? [video.note] : [video];
     }
     let text: string | null = null;
     if (data.base64) {
@@ -145,6 +172,13 @@ function payloadToParts(
     return "note" in image ? [image.note] : [image];
   }
 
+  if (isVideoMedia(type) || isVideoName(filename)) {
+    const media = isVideoMedia(type) ? type : "video/mp4";
+    const url = raw.startsWith("data:") ? raw : `data:${media};base64,${raw.replace(/\s/g, "")}`;
+    const video = videoPartFromUrl(url);
+    return "note" in video ? [video.note] : [video];
+  }
+
   if (!type || isTextMedia(type)) {
     const decoded = !type && /^[A-Za-z0-9+/=\s]+$/.test(raw) && raw.length > 32
       ? decodeBase64Text(raw)
@@ -166,8 +200,8 @@ function imageUrlOf(value: unknown): string | null {
 }
 
 /**
- * Turns OpenAI, Responses, and Anthropic file/image content parts into the
- * text plus `image_url` parts llama-server accepts.
+ * Turns OpenAI, Responses, and Anthropic file, image, and video content parts
+ * into the text, `image_url`, and `video_url` parts llama-server accepts.
  */
 export function normalizeMessageContent(content: unknown): unknown {
   const parts = Array.isArray(content)
@@ -178,7 +212,7 @@ export function normalizeMessageContent(content: unknown): unknown {
   if (!parts) return content;
 
   const texts: string[] = [];
-  const images: NormalizedImagePart[] = [];
+  const media: NormalizedMediaPart[] = [];
 
   for (const part of parts) {
     if (typeof part === "string") {
@@ -198,7 +232,27 @@ export function normalizeMessageContent(content: unknown): unknown {
       if (!url) continue;
       const image = imagePartFromUrl(url);
       if ("note" in image) texts.push(image.note);
-      else images.push(image);
+      else media.push(image);
+      continue;
+    }
+
+    if (type === "video_url" || type === "input_video") {
+      const videoObj = isPlainObject(part.video_url)
+        ? part.video_url
+        : isPlainObject(part.input_video)
+          ? part.input_video
+          : part;
+      const url =
+        imageUrlOf(videoObj) ??
+        (typeof videoObj.data === "string" ? videoObj.data : null) ??
+        imageUrlOf(part.url);
+      if (!url) continue;
+      const videoUrl = url.startsWith("data:") || url.startsWith("http") || url.startsWith("file:")
+        ? url
+        : `data:video/mp4;base64,${url.replace(/\s/g, "")}`;
+      const video = videoPartFromUrl(videoUrl);
+      if ("note" in video) texts.push(video.note);
+      else media.push(video);
       continue;
     }
 
@@ -207,19 +261,39 @@ export function normalizeMessageContent(content: unknown): unknown {
       if (direct) {
         const image = imagePartFromUrl(direct);
         if ("note" in image) texts.push(image.note);
-        else images.push(image);
+        else media.push(image);
         continue;
       }
       const source = isPlainObject(part.source) ? part.source : null;
       if (source?.type === "base64" && typeof source.data === "string") {
-        const media = typeof source.media_type === "string" ? source.media_type : "image/png";
-        const image = imagePartFromUrl(`data:${media};base64,${source.data}`);
+        const mediaType = typeof source.media_type === "string" ? source.media_type : "image/png";
+        const image = imagePartFromUrl(`data:${mediaType};base64,${source.data}`);
         if ("note" in image) texts.push(image.note);
-        else images.push(image);
+        else media.push(image);
       } else if (source?.type === "url" && typeof source.url === "string") {
         const image = imagePartFromUrl(source.url);
         if ("note" in image) texts.push(image.note);
-        else images.push(image);
+        else media.push(image);
+      }
+      continue;
+    }
+
+    if (type === "video") {
+      const source = isPlainObject(part.source) ? part.source : null;
+      const direct = typeof part.video === "string" ? part.video : imageUrlOf(part.url);
+      if (direct) {
+        const video = videoPartFromUrl(direct);
+        if ("note" in video) texts.push(video.note);
+        else media.push(video);
+      } else if (source?.type === "base64" && typeof source.data === "string") {
+        const mediaType = typeof source.media_type === "string" ? source.media_type : "video/mp4";
+        const video = videoPartFromUrl(`data:${mediaType};base64,${source.data}`);
+        if ("note" in video) texts.push(video.note);
+        else media.push(video);
+      } else if (source?.type === "url" && typeof source.url === "string") {
+        const video = videoPartFromUrl(source.url);
+        if ("note" in video) texts.push(video.note);
+        else media.push(video);
       }
       continue;
     }
@@ -245,18 +319,18 @@ export function normalizeMessageContent(content: unknown): unknown {
         texts.push(`[Attached file ${filename} had no data.]`);
         continue;
       }
-      for (const piece of payloadToParts(raw, mediaType, filename)) {
+      for (const piece of payloadToParts(raw, mediaType || (isVideoName(filename) ? "video/mp4" : undefined), filename)) {
         if (typeof piece === "string") texts.push(piece);
-        else images.push(piece);
+        else media.push(piece);
       }
     }
   }
 
   const text = texts.filter(Boolean).join("\n\n");
-  if (images.length === 0) return text;
-  const out: Array<{ type: "text"; text: string } | NormalizedImagePart> = [];
+  if (media.length === 0) return text;
+  const out: Array<{ type: "text"; text: string } | NormalizedMediaPart> = [];
   if (text) out.push({ type: "text", text });
-  out.push(...images);
+  out.push(...media);
   return out;
 }
 
