@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
@@ -31,7 +32,6 @@ internal sealed class MainForm : Form
     private Process? _backendProc;
     private bool _ownsBackend;
     private bool _isExiting;
-    private bool _shownTrayBalloon;
     private Icon? _appIcon;
 
     public MainForm(LaunchOptions options, EventWaitHandle showWindowEvent)
@@ -161,7 +161,7 @@ internal sealed class MainForm : Form
         {
             Enabled = false,
         };
-        var quitItem = new ToolStripMenuItem("Quit Tachyon", null, (_, _) => QuitApplication());
+        var quitItem = new ToolStripMenuItem("Quit and Stop Server", null, (_, _) => QuitApplication());
 
         menu.Items.Add(openItem);
         menu.Items.Add(new ToolStripSeparator());
@@ -501,6 +501,7 @@ internal sealed class MainForm : Form
         _overlayPanel.BringToFront();
         _statusLabel.Text = "Restarting backend...";
         _detailLabel.Text = "Unloading active model & restarting server...";
+        TryStopLoadedModel();
         ShutdownOwnedBackend();
         await InitializeAppAsync();
     }
@@ -530,32 +531,16 @@ internal sealed class MainForm : Form
 
     private void ShutdownOwnedBackend()
     {
-        if (!_ownsBackend || _backendProc is null) return;
         var proc = _backendProc;
         _backendProc = null;
         _ownsBackend = false;
+        if (proc is null) return;
 
         try
         {
             if (!proc.HasExited)
             {
-                try
-                {
-                    using var stopClient = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                    stopClient.PostAsync($"http://127.0.0.1:{_options.Port}/api/host/stop", null)
-                        .GetAwaiter()
-                        .GetResult();
-                }
-                catch
-                {
-                    // proceed directly to tree termination
-                }
-
-                if (!proc.HasExited)
-                {
-                    proc.Kill(entireProcessTree: true);
-                    proc.WaitForExit(3000);
-                }
+                KillProcessTree(proc.Id);
             }
         }
         catch
@@ -568,34 +553,167 @@ internal sealed class MainForm : Form
         }
     }
 
+    private bool _didStopEverything;
+
+    /// <summary>
+    /// Unloads the model, then stops the Tachyon backend whether this window spawned it or attached to it.
+    /// </summary>
+    private void StopEverything()
+    {
+        if (_didStopEverything) return;
+        _didStopEverything = true;
+
+        if (!string.IsNullOrEmpty(_options.ExplicitUrl))
+        {
+            ShutdownOwnedBackend();
+            return;
+        }
+
+        var llamaPid = TryReadLlamaServerPid();
+        TryStopLoadedModel();
+        if (llamaPid is int modelPid)
+        {
+            KillProcessTree(modelPid);
+        }
+
+        ShutdownOwnedBackend();
+
+        foreach (var pid in FindListeningPids(_options.Port))
+        {
+            KillProcessTree(pid);
+        }
+    }
+
+    private int? TryReadLlamaServerPid()
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+            var json = client.GetStringAsync($"http://127.0.0.1:{_options.Port}/api/status")
+                .GetAwaiter()
+                .GetResult();
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("host", out var host) &&
+                host.TryGetProperty("pid", out var pidEl) &&
+                pidEl.TryGetInt32(out var pid) &&
+                pid > 0)
+            {
+                return pid;
+            }
+        }
+        catch
+        {
+            // backend already gone
+        }
+        return null;
+    }
+
+    private void TryStopLoadedModel()
+    {
+        try
+        {
+            using var stopClient = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
+            stopClient.PostAsync($"http://127.0.0.1:{_options.Port}/api/host/stop", null)
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch
+        {
+            // backend already gone, or unload timed out; process kill follows
+        }
+    }
+
+    private static List<int> FindListeningPids(int port)
+    {
+        var pids = new List<int>();
+        try
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = "netstat",
+                Arguments = "-ano -p tcp",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                CreateNoWindow = true,
+                StandardOutputEncoding = Encoding.UTF8,
+            };
+            using var proc = Process.Start(psi);
+            if (proc is null) return pids;
+            var output = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit(3000);
+            var suffix = ":" + port.ToString();
+            foreach (var raw in output.Split('\n'))
+            {
+                var line = raw.Trim();
+                if (!line.StartsWith("TCP", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!line.Contains("LISTENING", StringComparison.OrdinalIgnoreCase)) continue;
+                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 5) continue;
+                if (!parts[1].EndsWith(suffix, StringComparison.Ordinal)) continue;
+                if (int.TryParse(parts[^1], out var pid) && pid > 0 && !pids.Contains(pid))
+                {
+                    pids.Add(pid);
+                }
+            }
+        }
+        catch
+        {
+            // netstat unavailable
+        }
+        return pids;
+    }
+
+    private static void KillProcessTree(int pid)
+    {
+        if (pid <= 0 || pid == Environment.ProcessId) return;
+        try
+        {
+            using var proc = Process.GetProcessById(pid);
+            if (proc.HasExited) return;
+            proc.Kill(entireProcessTree: true);
+            proc.WaitForExit(4000);
+        }
+        catch
+        {
+            // already exited or access denied
+        }
+    }
+
+    private void HideToTray()
+    {
+        ShowInTaskbar = false;
+        Hide();
+        _trayIcon.Visible = true;
+        _trayIcon.Text = "Tachyon is running in the tray";
+        _trayIcon.ShowBalloonTip(
+            2500,
+            "Tachyon is still running",
+            "The window is in the system tray and the server stays up. Right-click the tray icon and choose Quit and Stop Server to shut everything down.",
+            ToolTipIcon.Info);
+    }
+
     private void QuitApplication()
     {
         _isExiting = true;
+        _trayIcon.Text = "Stopping Tachyon...";
         Close();
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!_isExiting && e.CloseReason == CloseReason.UserClosing)
+        var userHidTheWindow = !_isExiting &&
+            e.CloseReason is CloseReason.UserClosing or CloseReason.None;
+
+        if (userHidTheWindow)
         {
             e.Cancel = true;
-            ShowInTaskbar = false;
-            Hide();
-            if (!_shownTrayBalloon)
-            {
-                _shownTrayBalloon = true;
-                _trayIcon.ShowBalloonTip(
-                    2500,
-                    "Tachyon is running in the tray",
-                    $"OpenAI API remains active on http://localhost:{_options.Port}/v1",
-                    ToolTipIcon.Info);
-            }
+            HideToTray();
             return;
         }
 
         _shutdownCts.Cancel();
+        StopEverything();
         _trayIcon.Visible = false;
-        ShutdownOwnedBackend();
         _http.Dispose();
         _webView.Dispose();
         _trayIcon.Dispose();
