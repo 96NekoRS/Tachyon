@@ -31,6 +31,11 @@ export function getDefaultNgramDir(): string {
   return dir;
 }
 
+/** Build output folder of the bundled custom Qwen4 CUDA engine (qwen4-server). */
+export function getQwen4EngineDir(): string {
+  return path.join(PROJECT_ROOT, "qwen4-engine", "build");
+}
+
 export function getClientDistDir(): string {
   return path.join(PROJECT_ROOT, "client", "dist");
 }

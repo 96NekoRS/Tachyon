@@ -77,6 +77,7 @@ function defaultSettings(): AppSettings {
     modelDirs: [getDefaultModelsDir()],
     ngramDirs: [getDefaultNgramDir()],
     customLlamaServerPath: process.env.LLAMA_SERVER_PATH || null,
+    customQwen4ServerPath: process.env.QWEN4_SERVER_PATH || null,
     hostPort: getEnvHostPort() ?? 8080,
     internalPort: getEnvInternalPort() ?? 8081,
     apiKey: process.env.TACHYON_API_KEY ?? process.env.LLAMA_HOST_API_KEY ?? "",
@@ -523,6 +524,10 @@ export function saveModelProfile(
     benchmarkResults !== undefined ? benchmarkResults ?? null : existing?.benchmark ?? null;
   const benchJson = finalBenchmark ? JSON.stringify(finalBenchmark) : null;
   const updatedAt = Date.now();
+  const storedConfig: HostLaunchConfig = {
+    ...config,
+    engine: config.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
+  };
 
   database
     .query(
@@ -533,9 +538,9 @@ export function saveModelProfile(
          benchmark_json = excluded.benchmark_json,
          updated_at = excluded.updated_at`
     )
-    .run(storedPath, JSON.stringify(config), benchJson, updatedAt);
+    .run(storedPath, JSON.stringify(storedConfig), benchJson, updatedAt);
 
-  return { config, benchmark: finalBenchmark, updatedAt };
+  return { config: storedConfig, benchmark: finalBenchmark, updatedAt };
 }
 
 export function deleteModelProfile(modelPath: string): boolean {
@@ -569,6 +574,7 @@ export function getModelProfile(modelPath: string): {
     return {
       config: {
         ...parsedConfig,
+        engine: parsedConfig.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
         reasoningMode:
           parsedConfig.reasoningMode ??
           (parsedConfig.reasoningFormat === "none" ? "auto" : "on"),

@@ -28,6 +28,42 @@ let appServer: AppServerInstance | null = null;
 let tempRoot = "";
 let modelFilePath = "";
 
+function writeMinimalLlamaGguf(targetPath: string) {
+  const chunks: Buffer[] = [];
+  const u32 = (n: number) => {
+    const b = Buffer.allocUnsafe(4);
+    b.writeUInt32LE(n, 0);
+    chunks.push(b);
+  };
+  const u64 = (n: number) => {
+    const b = Buffer.allocUnsafe(8);
+    b.writeBigUInt64LE(BigInt(n), 0);
+    chunks.push(b);
+  };
+  const str = (s: string) => {
+    const buf = Buffer.from(s, "utf8");
+    u64(buf.length);
+    chunks.push(buf);
+  };
+
+  u32(0x46554747);
+  u32(3);
+  u64(1);
+  u64(1);
+  str("general.architecture");
+  u32(8);
+  str("llama");
+  str("token_embd.weight");
+  u32(2);
+  u64(32);
+  u64(32);
+  u32(0);
+  u64(0);
+  const head = Buffer.concat(chunks);
+  const pad = (32 - (head.length % 32)) % 32;
+  fs.writeFileSync(targetPath, Buffer.concat([head, Buffer.alloc(pad + 64)]));
+}
+
 function writeMinimalQwen4Gguf(targetPath: string) {
   const chunks: Buffer[] = [];
   const u32 = (n: number) => {
@@ -513,6 +549,70 @@ describe("Tachyon OpenAI API & Control Plane", () => {
     const listAfterJson = (await listAfterDel.json()) as { models: GgufModelInfo[] };
     expect(listAfterJson.models[0].savedConfig).toBeNull();
     expect(listAfterJson.models[0].savedProfileUpdatedAt).toBeNull();
+  });
+
+  test("saves a per-model Qwen4 Engine choice and rejects it for other architectures", async () => {
+    const optRes = await fetch(`${appServer!.url}/api/optimize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        modelPath: modelFilePath,
+        engine: "qwen4-engine",
+        goal: "balanced",
+        vramBudgetMode: "total",
+      }),
+    });
+    expect(optRes.status).toBe(200);
+    const opt = (await optRes.json()) as OptimizationResult;
+    expect(opt.config.engine).toBe("qwen4-engine");
+    expect(opt.config.mtpDraftNMax).toBeLessThanOrEqual(3);
+    expect(opt.notes.join("\n")).toContain("Qwen4 Engine");
+
+    const saveRes = await fetch(`${appServer!.url}/api/models/profile`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        modelPath: modelFilePath,
+        config: { ...opt.config, modelAlias: "engine-switch" },
+      }),
+    });
+    expect(saveRes.status).toBe(200);
+    const listed = (await (await fetch(`${appServer!.url}/api/models`)).json()) as {
+      models: GgufModelInfo[];
+    };
+    const saved = listed.models.find((m) => m.path === modelFilePath);
+    expect(saved?.savedConfig?.engine).toBe("qwen4-engine");
+    expect(saved?.savedConfig?.modelAlias).toBe("engine-switch");
+
+    const statusRes = await fetch(`${appServer!.url}/api/status`);
+    const status = (await statusRes.json()) as HostStatusResponse;
+    expect(typeof status.runtime.qwen4EngineFound).toBe("boolean");
+
+    const llamaPath = path.join(path.dirname(modelFilePath), "Llama-Test-Q4_K_M.gguf");
+    writeMinimalLlamaGguf(llamaPath);
+    const scanRes = await fetch(`${appServer!.url}/api/models/scan`, { method: "POST" });
+    expect(scanRes.status).toBe(200);
+
+    const startRes = await fetch(`${appServer!.url}/api/host/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        config: { ...opt.config, modelPath: llamaPath, engine: "qwen4-engine" },
+      }),
+    });
+    expect(startRes.status).toBe(400);
+    const startJson = (await startRes.json()) as { error?: string };
+    expect(startJson.error ?? "").toContain("single-file Qwen4");
+
+    fs.rmSync(llamaPath, { force: true });
+    await fetch(`${appServer!.url}/api/models/profile?modelPath=${encodeURIComponent(modelFilePath)}`, {
+      method: "DELETE",
+    });
+    const cleanup = await fetch(`${appServer!.url}/api/models/scan`, { method: "POST" });
+    expect(cleanup.status).toBe(200);
+    const after = (await cleanup.json()) as { models: GgufModelInfo[] };
+    expect(after.models.some((m) => m.path === llamaPath)).toBe(false);
+    expect(after.models.find((m) => m.path === modelFilePath)?.savedConfig).toBeNull();
   });
 
   test("discovers n-gram folder GGUFs, configures --ple with disk streaming, and saves --ple profile", async () => {

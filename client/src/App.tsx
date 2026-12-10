@@ -46,6 +46,7 @@ export function App() {
               ngramFiles={store.ngramFiles}
               host={store.status?.host ?? null}
               settings={store.status?.settings ?? null}
+              runtime={store.status?.runtime ?? null}
               benchmark={store.benchmark}
               downloads={store.downloads}
               logs={store.logs}

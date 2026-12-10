@@ -6,6 +6,7 @@ import type {
   GgufModelInfo,
   HostLaunchConfig,
   HostStatusResponse,
+  InferenceEngine,
   OptimizationRequest,
   PleNgramFileInfo,
   TelemetryHistoryResponse,
@@ -31,6 +32,7 @@ import { detectCudaEnvironment, getHardwareSnapshot } from "../runtime/cuda.ts";
 import {
   cancelRuntimeDownload,
   findLlamaServerBinary,
+  findQwen4ServerBinary,
   getRuntimeStatus,
   installLatestCuda13Runtime,
   isRuntimeInstallActive,
@@ -40,7 +42,11 @@ import {
   downloadHuggingFaceFiles,
   listHuggingFaceGgufFiles,
 } from "../runtime/hf-downloader.ts";
-import type { LlamaServerManager } from "../runtime/process.ts";
+import {
+  modelSupportsQwen4Engine,
+  resolveInferenceEngine,
+  type LlamaServerManager,
+} from "../runtime/process.ts";
 import type { TelemetryCollector } from "../telemetry/collector.ts";
 
 export interface ApiRouterDeps {
@@ -84,6 +90,41 @@ function clearIncompatiblePle(cfg: HostLaunchConfig): HostLaunchConfig {
   };
 }
 
+function normalizeEngine(engine: unknown): InferenceEngine {
+  return engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp";
+}
+
+function resolveEngineBinary(
+  engine: InferenceEngine,
+  model: GgufModelInfo | null,
+  settings: AppSettings
+): { binaryPath: string } | { error: string } {
+  if (engine === "qwen4-engine" && !modelSupportsQwen4Engine(model)) {
+    return {
+      error:
+        "Qwen4 Engine only runs single-file Qwen4 GGUF models. Switch this model to llama.cpp.",
+    };
+  }
+  if (engine === "qwen4-engine") {
+    const { binaryPath } = findQwen4ServerBinary(settings.customQwen4ServerPath);
+    if (!binaryPath) {
+      return {
+        error:
+          "qwen4-server binary not found. Build qwen4-engine (qwen4-engine\\build.bat) or set a custom path in Runtime settings.",
+      };
+    }
+    return { binaryPath };
+  }
+  const { binaryPath } = findLlamaServerBinary(settings.customLlamaServerPath);
+  if (!binaryPath) {
+    return {
+      error:
+        "llama-server binary not found. Install the CUDA 13 runtime or set a custom binary path.",
+    };
+  }
+  return { binaryPath };
+}
+
 function applyLaunchPleSafeguard(
   cfg: HostLaunchConfig,
   modelInfo: GgufModelInfo | null,
@@ -94,6 +135,13 @@ function applyLaunchPleSafeguard(
     requested && modelInfo && !isCompatiblePlePath(modelInfo, requested)
       ? clearIncompatiblePle(cfg)
       : cfg;
+  if (
+    resolveInferenceEngine(base) === "qwen4-engine" &&
+    explicitPleProvided &&
+    !(base.pleNgramPath && base.pleNgramPath.trim())
+  ) {
+    return base;
+  }
   if (base.pleNgramPath && base.pleNgramPath.trim()) {
     return base;
   }
@@ -150,7 +198,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
         const settings = getSettings();
         const [cuda, runtime] = await Promise.all([
           detectCudaEnvironment(),
-          getRuntimeStatus(settings.customLlamaServerPath, false),
+          getRuntimeStatus(settings.customLlamaServerPath, false, settings.customQwen4ServerPath),
         ]);
         const resp: HostStatusResponse = {
           host: deps.hostManager.getState(),
@@ -201,6 +249,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
         const configToSave: HostLaunchConfig = {
           ...body.config,
           modelPath: targetPath,
+          engine: normalizeEngine(body.config.engine),
         };
         const saved = saveModelProfile(targetPath, configToSave);
         const models = hydrateModelProfiles(deps.getCachedModels());
@@ -291,6 +340,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
           goal?: OptimizationRequest["goal"];
           vramBudgetMode?: OptimizationRequest["vramBudgetMode"];
           headroomMiB?: number;
+          engine?: InferenceEngine;
           wait?: boolean;
         }>(req);
 
@@ -301,12 +351,12 @@ export function createApiHandler(deps: ApiRouterDeps) {
           getSingleModelInfo(body.modelPath, settings.modelDirs, settings.ngramDirs);
         if (!model) return apiError(404, `GGUF model not found: ${body.modelPath}`);
 
-        const { binaryPath } = findLlamaServerBinary(settings.customLlamaServerPath);
-        if (!deps.trialRunner && !binaryPath) {
-          return apiError(
-            400,
-            "llama-server binary not found. Install CUDA 13 runtime in Runtime & CUDA 13 first."
-          );
+        const requestedEngine = normalizeEngine(
+          body.engine ?? model.savedConfig?.engine
+        );
+        const located = resolveEngineBinary(requestedEngine, model, settings);
+        if (!deps.trialRunner && "error" in located) {
+          return apiError(400, located.error);
         }
 
         const runPromise = deps.benchmarkTuner.run({
@@ -316,7 +366,8 @@ export function createApiHandler(deps: ApiRouterDeps) {
           headroomMiB: body.headroomMiB ?? settings.autoOptimizeHeadroomMiB,
           internalPort: settings.internalPort,
           hostManager: deps.hostManager,
-          binaryPath,
+          binaryPath: "binaryPath" in located ? located.binaryPath : null,
+          engine: requestedEngine,
           sampleGpuStats: () => deps.telemetry.getLatestGpuStats(),
           trialRunner: deps.trialRunner,
         });
@@ -355,21 +406,19 @@ export function createApiHandler(deps: ApiRouterDeps) {
         }
 
         const settings = getSettings();
-        const { binaryPath } = findLlamaServerBinary(settings.customLlamaServerPath);
-        if (!binaryPath) {
-          return apiError(
-            400,
-            "llama-server binary not found. Install the CUDA 13 runtime or set a custom binary path."
-          );
-        }
-
+        const requestedEngine = normalizeEngine(body.config.engine);
         const rawConfig: HostLaunchConfig = {
           ...body.config,
           port: settings.internalPort,
+          engine: requestedEngine,
         };
         const modelInfo =
           deps.getCachedModels().find((m) => m.path === path.resolve(rawConfig.modelPath)) ??
           getSingleModelInfo(rawConfig.modelPath, settings.modelDirs, settings.ngramDirs);
+        const located = resolveEngineBinary(requestedEngine, modelInfo, settings);
+        if ("error" in located) {
+          return apiError(400, located.error);
+        }
 
         const explicitPleProvided = Object.prototype.hasOwnProperty.call(
           body.config,
@@ -383,7 +432,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
         saveModelProfile(launchConfig.modelPath, launchConfig);
         updateSettings({ lastModelPath: path.resolve(launchConfig.modelPath) });
 
-        const state = await deps.hostManager.start(binaryPath, launchConfig, modelInfo);
+        const state = await deps.hostManager.start(located.binaryPath, launchConfig, modelInfo);
         return json({ state }, state.state === "running" ? 200 : 500);
       }
 
@@ -401,15 +450,24 @@ export function createApiHandler(deps: ApiRouterDeps) {
           return apiError(400, "No active configuration to restart.");
         }
         const settings = getSettings();
-        const { binaryPath } = findLlamaServerBinary(settings.customLlamaServerPath);
-        if (!binaryPath) {
-          return apiError(400, "llama-server binary not found.");
+        const requestedEngine = resolveInferenceEngine(cfg);
+        const located = resolveEngineBinary(requestedEngine, current.activeModel, settings);
+        if ("error" in located) {
+          return apiError(400, located.error);
         }
         const launchCfg = applyLaunchMmprojSafeguard(
-          applyLaunchPleSafeguard(cfg, current.activeModel, Boolean(cfg.pleNgramPath)),
+          applyLaunchPleSafeguard(
+            { ...cfg, engine: requestedEngine },
+            current.activeModel,
+            Boolean(cfg.pleNgramPath)
+          ),
           current.activeModel
         );
-        const state = await deps.hostManager.start(binaryPath, launchCfg, current.activeModel);
+        const state = await deps.hostManager.start(
+          located.binaryPath,
+          launchCfg,
+          current.activeModel
+        );
         return json({ state }, state.state === "running" ? 200 : 500);
       }
 
@@ -423,7 +481,7 @@ export function createApiHandler(deps: ApiRouterDeps) {
         const settings = getSettings();
         const [cuda, runtime] = await Promise.all([
           detectCudaEnvironment(),
-          getRuntimeStatus(settings.customLlamaServerPath, true),
+          getRuntimeStatus(settings.customLlamaServerPath, true, settings.customQwen4ServerPath),
         ]);
         return json({ cuda, runtime });
       }

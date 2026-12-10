@@ -3,6 +3,7 @@ import path from "node:path";
 import type {
   GgufModelInfo,
   HostLaunchConfig,
+  InferenceEngine,
   KvCacheType,
   LazyMode,
   OptimizationGoal,
@@ -13,6 +14,7 @@ import type {
 } from "../../../shared/types.ts";
 import type { HardwareSnapshot } from "../runtime/cuda.ts";
 import { isLocalModelNgram } from "../gguf/scanner.ts";
+import { modelSupportsQwen4Engine } from "../runtime/process.ts";
 
 const MIB = 1024 * 1024;
 
@@ -396,7 +398,17 @@ export function computeOptimalSettings(
   const ctxCheckpoints = isHybridRecurrent ? 64 : 32;
   const checkpointMinStep = isHybridRecurrent ? 2048 : 8192;
 
+  const engine: InferenceEngine =
+    request.engine === "qwen4-engine" && modelSupportsQwen4Engine(model)
+      ? "qwen4-engine"
+      : "llama.cpp";
+  const isQwen4Engine = engine === "qwen4-engine";
+  const engineMtpDraftNMax = isQwen4Engine
+    ? Math.min(3, Math.max(1, chosen.mtpDraftNMax))
+    : chosen.mtpDraftNMax;
+
   const config: HostLaunchConfig = {
+    engine,
     modelPath: model.path,
     modelAlias: model.id,
     port: internalPort,
@@ -417,7 +429,7 @@ export function computeOptimalSettings(
     fitMode: chosen.vram.fitsInVram ? "off" : "on",
     fitTargetMiB: headroomMiB,
     mtpEnabled: chosen.mtpEnabled,
-    mtpDraftNMax: chosen.mtpDraftNMax,
+    mtpDraftNMax: engineMtpDraftNMax,
     mtpDraftNMin: 0,
     mtpDraftPMin: null,
     mtpSampling: "probabilistic",
@@ -466,6 +478,19 @@ export function computeOptimalSettings(
 
   const notes: string[] = [];
   const warnings: string[] = [];
+  if (request.engine === "qwen4-engine" && !isQwen4Engine) {
+    warnings.push(
+      "Qwen4 Engine only runs single-file Qwen4 GGUF models. Staying on llama.cpp."
+    );
+  }
+
+  if (isQwen4Engine) {
+    notes.push(
+      `Qwen4 Engine (qwen4-server): weights are auto-placed across free VRAM and pinned host RAM, FP16 KV cache, CUDA Graph decode${
+        chosen.mtpEnabled ? ` with MTP k=${engineMtpDraftNMax}` : ""
+      }. llama.cpp-only offload/KV flags are ignored.`
+    );
+  }
 
   if (hardware.cuda.gpus[0]) {
     notes.push(
@@ -477,42 +502,65 @@ export function computeOptimalSettings(
       `Hybrid attention detected: ${model.fullAttentionLayerCount} full-attention + ${model.recurrentLayerCount} recurrent layers — KV cache scales only with full-attention layers.`
     );
   }
-  notes.push(
-    `Prompt token caching enabled (--cache-prompt --cache-ram ${cacheRamMiB} --ctx-checkpoints ${ctxCheckpoints} --checkpoint-min-step ${checkpointMinStep}${
-      cacheReuse > 0 ? ` --cache-reuse ${cacheReuse}` : ""
-    }).`
-  );
-  if (pleDiskStreamed) {
-    const sizeText =
-      pleTableMiB > 0 ? `${(pleTableMiB / 1024).toFixed(2)} GB` : "external/embedded";
+  if (isQwen4Engine) {
+    if (selectedPlePath) {
+      notes.push(
+        `PLE n-gram table streamed from disk (--ple ${path.basename(selectedPlePath)}).`
+      );
+    } else {
+      notes.push("PLE n-gram table disabled (--no-ple).");
+    }
+    if (chosen.mtpEnabled) {
+      notes.push(
+        `MTP speculative decoding enabled (--mtp ${engineMtpDraftNMax}) using embedded NextN tensors.`
+      );
+    }
     notes.push(
-      `PLE n-gram table (${sizeText}) excluded from VRAM and resident RAM via --lazy-mode on and -ot per_layer_token_embd=CPU${
-        selectedPlePath ? ` (--ple ${path.basename(selectedPlePath)})` : ""
-      }.`
+      "Context size, PLE, MTP depth, and reasoning mode are applied. GPU offload, KV type, flash attention, MoE split, and prompt-cache flags stay stored for llama.cpp."
     );
-  } else if (hasAnyPle && pleOffloadToCpu) {
+    if (!chosen.vram.fitsInVram) {
+      warnings.push(
+        `Estimated weights exceed the VRAM budget (${trunkMiB} MiB vs ${Math.round(budgetMiB)} MiB). qwen4-server keeps the overflow in pinned host RAM.`
+      );
+    }
+  } else {
     notes.push(
-      `PLE n-gram table (${(pleTableMiB / 1024).toFixed(2)} GB) kept off VRAM (-ot per_layer_token_embd=CPU) in system RAM.`
+      `Prompt token caching enabled (--cache-prompt --cache-ram ${cacheRamMiB} --ctx-checkpoints ${ctxCheckpoints} --checkpoint-min-step ${checkpointMinStep}${
+        cacheReuse > 0 ? ` --cache-reuse ${cacheReuse}` : ""
+      }).`
     );
-  }
-  if (chosen.mtpEnabled) {
-    notes.push(
-      `MTP speculative decoding enabled (--spec-type draft-mtp --spec-draft-n-max ${chosen.mtpDraftNMax}) using ${model.mtpEmbedded ? "embedded NextN tensors" : "paired sidecar MTP GGUF"}.`
-    );
-  } else if (mtpSupported && wantMtp) {
-    warnings.push(
-      `MTP head was disabled automatically because keeping MTP in VRAM would force trunk layer spill onto system RAM.`
-    );
-  }
-  if (chosen.moeOffloadMode !== "none") {
-    notes.push(
-      `MoE expert offloading engaged (${chosen.moeOffloadMode === "all" ? "--cpu-moe" : `--n-cpu-moe ${chosen.nCpuMoe}`}) so attention layers & KV cache remain 100% in VRAM.`
-    );
-  }
-  if (chosen.gpuLayers !== "all" && chosen.moeOffloadMode === "none") {
-    warnings.push(
-      `Model exceeds VRAM budget (${trunkMiB} MiB vs ${Math.round(budgetMiB)} MiB). Offloading ${chosen.gpuLayers}/${trunkLayers} layers to GPU with --fit on.`
-    );
+    if (pleDiskStreamed) {
+      const sizeText =
+        pleTableMiB > 0 ? `${(pleTableMiB / 1024).toFixed(2)} GB` : "external/embedded";
+      notes.push(
+        `PLE n-gram table (${sizeText}) excluded from VRAM and resident RAM via --lazy-mode on and -ot per_layer_token_embd=CPU${
+          selectedPlePath ? ` (--ple ${path.basename(selectedPlePath)})` : ""
+        }.`
+      );
+    } else if (hasAnyPle && pleOffloadToCpu) {
+      notes.push(
+        `PLE n-gram table (${(pleTableMiB / 1024).toFixed(2)} GB) kept off VRAM (-ot per_layer_token_embd=CPU) in system RAM.`
+      );
+    }
+    if (chosen.mtpEnabled) {
+      notes.push(
+        `MTP speculative decoding enabled (--spec-type draft-mtp --spec-draft-n-max ${chosen.mtpDraftNMax}) using ${model.mtpEmbedded ? "embedded NextN tensors" : "paired sidecar MTP GGUF"}.`
+      );
+    } else if (mtpSupported && wantMtp) {
+      warnings.push(
+        `MTP head was disabled automatically because keeping MTP in VRAM would force trunk layer spill onto system RAM.`
+      );
+    }
+    if (chosen.moeOffloadMode !== "none") {
+      notes.push(
+        `MoE expert offloading engaged (${chosen.moeOffloadMode === "all" ? "--cpu-moe" : `--n-cpu-moe ${chosen.nCpuMoe}`}) so attention layers & KV cache remain 100% in VRAM.`
+      );
+    }
+    if (chosen.gpuLayers !== "all" && chosen.moeOffloadMode === "none") {
+      warnings.push(
+        `Model exceeds VRAM budget (${trunkMiB} MiB vs ${Math.round(budgetMiB)} MiB). Offloading ${chosen.gpuLayers}/${trunkLayers} layers to GPU with --fit on.`
+      );
+    }
   }
   if (vramBudgetMode === "free" && totalGpuVramMiB > 0 && rawVramMiB < totalGpuVramMiB * 0.45) {
     warnings.push(

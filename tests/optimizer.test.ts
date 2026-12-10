@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { GgufModelInfo } from "../shared/types.ts";
 import { computeOptimalSettings } from "../server/src/optimizer/analytical.ts";
+import { generateBenchmarkCandidates } from "../server/src/optimizer/benchmark.ts";
 import type { HardwareSnapshot } from "../server/src/runtime/cuda.ts";
 
 const GIB = 1024 * 1024 * 1024;
@@ -289,5 +290,45 @@ describe("Analytical auto-optimizer", () => {
     expect(res.vram.weightsMiB).toBeLessThan(7000);
     expect(res.vram.fitsInVram).toBe(true);
     expect(res.estimatedRamMiB).toBeLessThan(2048);
+  });
+
+  test("selects qwen4-engine only for single-file Qwen4 models and clamps MTP trials", () => {
+    const hw = makeHardware(16303, 15200);
+    const model = makeQwen4DenseModel();
+    const qwen = computeOptimalSettings(model, hw, {
+      modelPath: model.path,
+      engine: "qwen4-engine",
+      goal: "max_speed",
+      vramBudgetMode: "free",
+    });
+    expect(qwen.config.engine).toBe("qwen4-engine");
+    expect(qwen.config.mtpDraftNMax).toBeLessThanOrEqual(3);
+    expect(qwen.notes.join("\n")).toContain("Qwen4 Engine");
+    expect(qwen.notes.join("\n")).not.toContain("--cache-prompt");
+
+    const trials = generateBenchmarkCandidates(qwen.config, model);
+    expect(trials.every((trial) => trial.config.engine === "qwen4-engine")).toBe(true);
+    expect(trials.every((trial) => trial.config.mtpDraftNMax <= 3)).toBe(true);
+    expect(trials.some((trial) => trial.config.mtpEnabled && trial.config.mtpDraftNMax === 3)).toBe(
+      true
+    );
+    expect(trials.some((trial) => trial.id === "mtp-n4")).toBe(false);
+
+    const sharded = computeOptimalSettings({ ...model, shardCount: 2 }, hw, {
+      modelPath: model.path,
+      engine: "qwen4-engine",
+      goal: "balanced",
+      vramBudgetMode: "free",
+    });
+    expect(sharded.config.engine).toBe("llama.cpp");
+    expect(sharded.warnings.join("\n")).toContain("single-file");
+
+    const other = computeOptimalSettings({ ...model, isQwen4: false, name: "Llama-3-8B" }, hw, {
+      modelPath: model.path,
+      engine: "qwen4-engine",
+      goal: "balanced",
+      vramBudgetMode: "free",
+    });
+    expect(other.config.engine).toBe("llama.cpp");
   });
 });

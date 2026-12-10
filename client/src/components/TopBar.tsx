@@ -90,6 +90,17 @@ export function TopBar({
           {activeName}
         </span>
 
+        {host?.state === "running" && host.activeConfig?.engine === "qwen4-engine" && (
+          <span className="rounded-md bg-cyan-500/15 px-2 py-0.5 text-[11px] font-semibold text-cyan-200 ring-1 ring-cyan-500/30">
+            Qwen4 Engine
+          </span>
+        )}
+        {host?.state === "running" && host.activeConfig?.engine !== "qwen4-engine" && (
+          <span className="rounded-md bg-slate-800 px-2 py-0.5 text-[11px] font-semibold text-slate-300 ring-1 ring-slate-700">
+            llama.cpp
+          </span>
+        )}
+
         {mtpOn && (
           <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 px-2 py-0.5 text-[11px] font-semibold text-amber-300 ring-1 ring-amber-500/30">
             <Zap className="h-3 w-3" />

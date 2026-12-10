@@ -181,6 +181,11 @@ function hydrateProfileWithLocalPle(
     model.usesPleNgram && !model.pleEmbedded ? model.pleNgramPaths[0] ?? null : null;
   const preferredPle = localPle ?? fallbackRequiredPle;
 
+  // PLE is optional on the custom Qwen4 engine: respect an explicit "no PLE" choice.
+  if (config.engine === "qwen4-engine" && profile.hasExplicitPleSetting && !config.pleNgramPath) {
+    return config;
+  }
+
   if (
     preferredPle &&
     (!profile.hasExplicitPleSetting ||

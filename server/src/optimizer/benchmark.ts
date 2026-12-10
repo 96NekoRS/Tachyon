@@ -3,12 +3,18 @@ import type {
   BenchmarkStatus,
   GgufModelInfo,
   HostLaunchConfig,
+  InferenceEngine,
   OptimizationGoal,
   VramBudgetMode,
 } from "../../../shared/types.ts";
 import { saveModelProfile } from "../db/database.ts";
 import { getHardwareSnapshot } from "../runtime/cuda.ts";
-import { buildLlamaServerArgs, LlamaServerManager } from "../runtime/process.ts";
+import {
+  buildServerArgs,
+  engineServerName,
+  LlamaServerManager,
+  resolveInferenceEngine,
+} from "../runtime/process.ts";
 import { parsePrometheusMetrics } from "../telemetry/prometheus.ts";
 import { computeOptimalSettings } from "./analytical.ts";
 
@@ -72,13 +78,56 @@ export function generateBenchmarkCandidates(
   model: GgufModelInfo
 ): Array<{ id: string; label: string; config: HostLaunchConfig }> {
   const raw: Array<{ id: string; label: string; config: HostLaunchConfig }> = [];
+  const isQwen4Engine = resolveInferenceEngine(baseConfig) === "qwen4-engine";
 
   raw.push({
     id: "baseline",
-    label: `Analytical Baseline (${baseConfig.cacheTypeK.toUpperCase()}${baseConfig.mtpEnabled ? `, MTP n=${baseConfig.mtpDraftNMax}` : ""})`,
+    label: isQwen4Engine
+      ? `Qwen4 Engine Baseline${baseConfig.mtpEnabled ? ` (MTP k=${baseConfig.mtpDraftNMax})` : ""}`
+      : `Analytical Baseline (${baseConfig.cacheTypeK.toUpperCase()}${baseConfig.mtpEnabled ? `, MTP n=${baseConfig.mtpDraftNMax}` : ""})`,
     config: { ...baseConfig },
   });
 
+  if (isQwen4Engine) {
+    if (model.mtpEmbedded) {
+      if (baseConfig.mtpEnabled) {
+        raw.push({
+          id: "mtp-off",
+          label: "MTP Disabled (Control)",
+          config: { ...baseConfig, mtpEnabled: false },
+        });
+      }
+      for (const k of [1, 2, 3]) {
+        if (baseConfig.mtpEnabled && baseConfig.mtpDraftNMax === k) continue;
+        raw.push({
+          id: `mtp-n${k}`,
+          label: `Qwen4 Engine MTP k=${k}`,
+          config: { ...baseConfig, mtpEnabled: true, mtpDraftNMax: k },
+        });
+      }
+    }
+  } else {
+    appendLlamaCandidates(raw, baseConfig, model);
+  }
+
+  // Deduplicate identical CLI arg outputs, keep max 6 trials
+  const seen = new Set<string>();
+  const unique: Array<{ id: string; label: string; config: HostLaunchConfig }> = [];
+  for (const item of raw) {
+    const key = buildServerArgs(item.config, model).join(" ");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(item);
+    if (unique.length >= 6) break;
+  }
+  return unique;
+}
+
+function appendLlamaCandidates(
+  raw: Array<{ id: string; label: string; config: HostLaunchConfig }>,
+  baseConfig: HostLaunchConfig,
+  model: GgufModelInfo
+): void {
   if (model.mtpEmbedded || baseConfig.mtpSidecarPath) {
     if (baseConfig.mtpEnabled) {
       raw.push({
@@ -125,18 +174,6 @@ export function generateBenchmarkCandidates(
       config: { ...baseConfig, ubatchSize: 512 },
     });
   }
-
-  // Deduplicate identical CLI arg outputs, keep max 6 trials
-  const seen = new Set<string>();
-  const unique: Array<{ id: string; label: string; config: HostLaunchConfig }> = [];
-  for (const item of raw) {
-    const key = buildLlamaServerArgs(item.config, model).join(" ");
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(item);
-    if (unique.length >= 6) break;
-  }
-  return unique;
 }
 
 export async function runLiveLlamaTrial(
@@ -185,7 +222,7 @@ export async function runLiveLlamaTrial(
       throw new Error("Benchmark cancelled");
     }
     if (state.state !== "running") {
-      throw new Error(state.error || "llama-server failed to become ready");
+      throw new Error(state.error || `${engineServerName(config)} failed to become ready`);
     }
 
     const baseUrl = `http://127.0.0.1:${config.port}`;
@@ -381,6 +418,7 @@ export class BenchmarkAutoTuner {
     internalPort: number;
     hostManager: LlamaServerManager;
     binaryPath: string | null;
+    engine?: InferenceEngine;
     sampleGpuStats: () => PowerStatsSample;
     trialRunner?: TrialRunner;
   }): Promise<BenchmarkStatus> {
@@ -388,7 +426,11 @@ export class BenchmarkAutoTuner {
       throw new Error("A benchmark run is already active.");
     }
     if (!options.trialRunner && !options.binaryPath) {
-      throw new Error("llama-server binary is missing. Install CUDA 13 runtime first.");
+      throw new Error(
+        options.engine === "qwen4-engine"
+          ? "qwen4-server binary is missing. Build qwen4-engine first."
+          : "llama-server binary is missing. Install CUDA 13 runtime first."
+      );
     }
 
     const ctrl = new AbortController();
@@ -403,6 +445,7 @@ export class BenchmarkAutoTuner {
     const hw = await getHardwareSnapshot();
     const analytical = computeOptimalSettings(options.model, hw, {
       modelPath: options.model.path,
+      engine: options.engine,
       goal: options.goal,
       vramBudgetMode: options.vramBudgetMode,
       headroomMiB: options.headroomMiB,
@@ -431,6 +474,7 @@ export class BenchmarkAutoTuner {
     this.status = {
       running: true,
       modelPath: options.model.path,
+      engine: options.engine,
       goal: options.goal,
       currentIndex: 0,
       totalCandidates: candidates.length,

@@ -86,6 +86,7 @@ export const api = {
     }),
   startBenchmark: (payload: {
     modelPath: string;
+    engine?: OptimizationRequest["engine"];
     goal: OptimizationRequest["goal"];
     vramBudgetMode: OptimizationRequest["vramBudgetMode"];
     headroomMiB?: number;

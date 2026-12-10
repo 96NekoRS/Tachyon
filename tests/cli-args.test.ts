@@ -3,7 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { GgufModelInfo, HostLaunchConfig } from "../shared/types.ts";
-import { buildLlamaServerArgs } from "../server/src/runtime/process.ts";
+import {
+  buildLlamaServerArgs,
+  buildQwen4ServerArgs,
+  buildServerArgs,
+} from "../server/src/runtime/process.ts";
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -357,5 +361,58 @@ describe("llama-server CLI flag generator", () => {
       mmprojPaths: [mmproj],
     } as GgufModelInfo);
     expect(fromModel[fromModel.indexOf("--mmproj") + 1]).toBe(mmproj);
+  });
+});
+
+describe("qwen4-server CLI flag generator", () => {
+  test("emits qwen4-server flags and clamps MTP depth to 1-3", () => {
+    const args = buildQwen4ServerArgs(
+      baseConfig({
+        engine: "qwen4-engine",
+        mtpEnabled: true,
+        mtpDraftNMax: 9,
+        pleNgramPath: null,
+        reasoningMode: "on",
+      })
+    );
+    const joined = args.join(" ");
+    expect(joined).toContain("-m C:\\models\\Qwen4-35B-A3B-Q4_K_M.gguf");
+    expect(joined).toContain("--host 127.0.0.1");
+    expect(joined).toContain("--alias qwen4-35b");
+    expect(joined).toContain("-c 32768");
+    expect(args).toContain("--no-ple");
+    expect(args).toContain("--mtp");
+    expect(args[args.indexOf("--mtp") + 1]).toBe("3");
+    expect(joined).toContain("--reasoning on");
+    expect(args).not.toContain("--n-cpu-moe");
+    expect(args).not.toContain("--metrics");
+    expect(args).not.toContain("-ngl");
+  });
+
+  test("passes a PLE file and disables MTP when requested", () => {
+    const ple = "D:\\models\\qwen4\\ngram\\Qwen4-ngram-Q8_0.gguf";
+    const args = buildQwen4ServerArgs(
+      baseConfig({
+        engine: "qwen4-engine",
+        pleNgramPath: ple,
+        mtpEnabled: false,
+      })
+    );
+    expect(args[args.indexOf("--ple") + 1]).toBe(ple);
+    expect(args).toContain("--no-mtp");
+    expect(args).not.toContain("--mtp");
+  });
+
+  test("buildServerArgs follows the per-model engine", () => {
+    const qwen = buildServerArgs(baseConfig({ engine: "qwen4-engine", pleNgramPath: null }));
+    expect(qwen).toContain("--no-ple");
+    expect(qwen).not.toContain("--metrics");
+
+    const llama = buildServerArgs(baseConfig({ engine: "llama.cpp" }));
+    expect(llama).toContain("--metrics");
+    expect(llama).not.toContain("--no-ple");
+
+    const omitted = buildServerArgs(baseConfig());
+    expect(omitted).toContain("--metrics");
   });
 });

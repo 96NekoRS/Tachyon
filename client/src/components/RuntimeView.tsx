@@ -38,6 +38,7 @@ export function RuntimeView({
   const [probing, setProbing] = useState(false);
 
   const [customPath, setCustomPath] = useState(settings?.customLlamaServerPath ?? "");
+  const [customQwen4Path, setCustomQwen4Path] = useState(settings?.customQwen4ServerPath ?? "");
   const [apiKey, setApiKey] = useState(settings?.apiKey ?? "");
   const [thinkingOutputMode, setThinkingOutputMode] = useState<ThinkingOutputMode>(
     settings?.thinkingOutputMode ?? "both"
@@ -69,6 +70,7 @@ export function RuntimeView({
     if (!settings) return;
     const key = JSON.stringify({
       customLlamaServerPath: settings.customLlamaServerPath ?? "",
+      customQwen4ServerPath: settings.customQwen4ServerPath ?? "",
       apiKey: settings.apiKey ?? "",
       thinkingOutputMode: settings.thinkingOutputMode ?? "both",
       contextCompressionMode: settings.contextCompressionMode ?? "hybrid",
@@ -79,6 +81,7 @@ export function RuntimeView({
     if (hydratedSettingsKey.current === key) return;
     hydratedSettingsKey.current = key;
     setCustomPath(settings.customLlamaServerPath ?? "");
+    setCustomQwen4Path(settings.customQwen4ServerPath ?? "");
     setApiKey(settings.apiKey ?? "");
     setThinkingOutputMode(settings.thinkingOutputMode ?? "both");
     setCompressionMode(settings.contextCompressionMode ?? "hybrid");
@@ -188,7 +191,7 @@ export function RuntimeView({
         <div>
           <h1 className="text-lg font-semibold text-white">Runtime, CUDA 13 & Gateway Settings</h1>
           <p className="text-xs text-slate-400">
-            Verify CUDA 13 readiness, install official llama.cpp CUDA 13 binaries, and configure OpenAI API settings
+            Verify CUDA 13 readiness, llama.cpp and the Qwen4 engine binaries, and OpenAI API settings
           </p>
         </div>
         <button
@@ -400,6 +403,34 @@ export function RuntimeView({
         </div>
       </div>
 
+      <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-white">Qwen4 Engine</h2>
+            <p className="mt-0.5 text-[11px] text-slate-400">
+              Per-model switch on single-file Qwen4 GGUFs. Built binary is used when no override is set.
+            </p>
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+              liveRuntime?.qwen4EngineFound
+                ? "bg-cyan-500/15 text-cyan-200"
+                : "bg-amber-500/15 text-amber-300"
+            }`}
+          >
+            {liveRuntime?.qwen4EngineFound
+              ? `Found (${liveRuntime.qwen4BinarySource ?? "bundled"})`
+              : "Not Built"}
+          </span>
+        </div>
+        <div className="flex justify-between gap-2 text-xs">
+          <span className="text-slate-400">qwen4-server</span>
+          <span className="max-w-xl truncate font-mono text-slate-200">
+            {liveRuntime?.qwen4BinaryPath ?? "None — run qwen4-engine\\build.bat"}
+          </span>
+        </div>
+      </div>
+
       {/* Model Directories & Gateway Settings */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4 space-y-3">
@@ -518,6 +549,19 @@ export function RuntimeView({
 
             <div>
               <label className="mb-1 block text-slate-400">
+                Custom qwen4-server Executable Path (optional override)
+              </label>
+              <input
+                type="text"
+                value={customQwen4Path}
+                onChange={(e) => setCustomQwen4Path(e.target.value)}
+                placeholder="Leave blank to use qwen4-engine\build\qwen4-server"
+                className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-3 py-2 font-mono text-slate-100"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-slate-400">
                 Thinking Token Output Format (/v1/chat/completions)
               </label>
               <select
@@ -622,6 +666,7 @@ export function RuntimeView({
                   handleSaveSettings({
                     apiKey,
                     customLlamaServerPath: customPath.trim() || null,
+                    customQwen4ServerPath: customQwen4Path.trim() || null,
                     thinkingOutputMode,
                     contextCompressionMode: compressionMode,
                     contextTriggerPct: triggerPct,

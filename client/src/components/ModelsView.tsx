@@ -28,11 +28,13 @@ import type {
   GgufModelInfo,
   HostLaunchConfig,
   HostProcessState,
+  InferenceEngine,
   HuggingFaceFileItem,
   LazyMode,
   OptimizationGoal,
   OptimizationResult,
   PleNgramFileInfo,
+  RuntimeStatus,
   ReasoningEffortLevel,
   ReasoningMode,
   ServerLogEntry,
@@ -48,11 +50,43 @@ const HF_PRESETS = [
   { label: "Bartowski GGUF Releases", repo: "bartowski" },
 ];
 
+function withEngine(cfg: HostLaunchConfig): HostLaunchConfig {
+  return {
+    ...cfg,
+    engine: cfg.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
+  };
+}
+
 function previewCommand(
   cfg: HostLaunchConfig | null,
   model?: GgufModelInfo | null
 ): string {
   if (!cfg) return "";
+  if (cfg.engine === "qwen4-engine") {
+    const parts = [
+      "qwen4-server",
+      "-m",
+      `"${cfg.modelPath}"`,
+      "--host 127.0.0.1",
+      `--port ${cfg.port}`,
+      `-c ${Math.max(512, Math.round(cfg.ctxSize))}`,
+    ];
+    if (cfg.modelAlias?.trim()) parts.push(`--alias "${cfg.modelAlias.trim()}"`);
+    const pleTarget = cfg.pleNgramPath?.trim() || "";
+    if (pleTarget) parts.push(`--ple "${pleTarget}"`);
+    else parts.push("--no-ple");
+    if (cfg.mtpEnabled) {
+      const k = Math.max(1, Math.min(3, Math.round(cfg.mtpDraftNMax || 2)));
+      parts.push(`--mtp ${k}`);
+    } else {
+      parts.push("--no-mtp");
+    }
+    parts.push(`--reasoning ${cfg.reasoningMode ?? "auto"}`);
+    for (const extra of cfg.extraArgs ?? []) {
+      if (extra.trim()) parts.push(extra.trim());
+    }
+    return parts.join(" ");
+  }
   const parts = [
     "llama-server",
     "-m",
@@ -186,6 +220,7 @@ export function ModelsView({
   ngramFiles,
   host,
   settings,
+  runtime,
   benchmark,
   downloads,
   logs,
@@ -196,6 +231,7 @@ export function ModelsView({
   ngramFiles: PleNgramFileInfo[];
   host: HostProcessState | null;
   settings: AppSettings | null;
+  runtime: RuntimeStatus | null;
   benchmark: BenchmarkStatus | null;
   downloads: Record<string, DownloadProgress>;
   logs: ServerLogEntry[];
@@ -292,12 +328,13 @@ export function ModelsView({
         ? host.activeConfig
         : selectedModel.savedConfig ?? null;
     if (initialCfg) {
-      setConfig(initialCfg);
+      setConfig(withEngine(initialCfg));
     }
 
     void api
       .optimizeModel({
         modelPath,
+        engine: initialCfg?.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
         goal,
         vramBudgetMode: vramMode,
         headroomMiB,
@@ -332,13 +369,52 @@ export function ModelsView({
     try {
       const res = await api.optimizeModel({
         modelPath: selectedModel.path,
+        engine: config?.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
         goal: nextGoal,
         vramBudgetMode: nextVramMode,
         headroomMiB: nextHeadroom,
+        pleNgramPath: config?.pleNgramPath,
+        pleOffloadToCpu: config?.pleOffloadToCpu,
+        lazyMode: config?.lazyMode,
       });
       setOptResult(res);
-      setConfig(res.config);
+      setConfig(withEngine(res.config));
     } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleEngineChange = async (engine: InferenceEngine) => {
+    if (!selectedModel || !config || (config.engine ?? "llama.cpp") === engine) return;
+    if (engine === "qwen4-engine" && !(selectedModel.isQwen4 && selectedModel.shardCount <= 1)) {
+      return;
+    }
+    setBusyAction("optimize");
+    setErrorMsg(null);
+    const previous = config;
+    setConfig({ ...config, engine });
+    try {
+      const res = await api.optimizeModel({
+        modelPath: selectedModel.path,
+        engine,
+        goal,
+        vramBudgetMode: vramMode,
+        headroomMiB,
+        pleNgramPath: previous.pleNgramPath,
+        pleOffloadToCpu: previous.pleOffloadToCpu,
+        lazyMode: previous.lazyMode,
+      });
+      setOptResult(res);
+      setConfig({
+        ...withEngine(res.config),
+        engine,
+        modelAlias: previous.modelAlias?.trim() ? previous.modelAlias : res.config.modelAlias,
+        extraArgs: previous.extraArgs,
+      });
+    } catch (err) {
+      setConfig(previous);
       setErrorMsg((err as Error).message);
     } finally {
       setBusyAction(null);
@@ -432,6 +508,7 @@ export function ModelsView({
     try {
       await api.startBenchmark({
         modelPath: selectedModel.path,
+        engine: config?.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
         goal,
         vramBudgetMode: vramMode,
         headroomMiB,
@@ -469,6 +546,7 @@ export function ModelsView({
     try {
       const res = await api.optimizeModel({
         modelPath: selectedModel.path,
+        engine: nextCfg.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp",
         goal,
         vramBudgetMode: vramMode,
         headroomMiB,
@@ -552,6 +630,11 @@ export function ModelsView({
   );
   const effectiveModelId = config?.modelAlias?.trim() || selectedModel?.id || "";
   const baseUrl = `${window.location.origin}/v1`;
+  const selectedEngine: InferenceEngine =
+    config?.engine === "qwen4-engine" ? "qwen4-engine" : "llama.cpp";
+  const qwen4Eligible = Boolean(selectedModel?.isQwen4 && selectedModel.shardCount <= 1);
+  const qwen4BinaryMissing =
+    selectedEngine === "qwen4-engine" && runtime !== null && runtime.qwen4EngineFound === false;
 
   return (
     <div className="space-y-4">
@@ -690,6 +773,11 @@ export function ModelsView({
                         {m.name}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
+                        {m.savedConfig?.engine === "qwen4-engine" && (
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200 ring-1 ring-cyan-500/30">
+                            Qwen4 Engine
+                          </span>
+                        )}
                         {m.savedConfig && (
                           <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/25">
                             Saved
@@ -870,7 +958,12 @@ export function ModelsView({
                     ) : null}
                     <button
                       type="button"
-                      disabled={busyAction === "launch"}
+                      disabled={busyAction === "launch" || qwen4BinaryMissing}
+                      title={
+                        qwen4BinaryMissing
+                          ? "qwen4-server was not found. Build qwen4-engine or set its path under Runtime."
+                          : undefined
+                      }
                       onClick={handleLaunch}
                       className="inline-flex items-center gap-1.5 rounded-lg bg-pink-600 px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-pink-500 disabled:opacity-50"
                     >
@@ -1041,6 +1134,67 @@ export function ModelsView({
                       {selectedModel.headCount} / {selectedModel.headCountKv}
                     </div>
                   </div>
+                </div>
+
+                <div className="mt-3 rounded-lg border border-slate-800 bg-[#080c14] p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-semibold text-white">Inference engine</div>
+                      <p className="mt-0.5 max-w-xl text-[11px] text-slate-400">
+                        Chosen per model and saved with this profile. Other models keep their own engine.
+                      </p>
+                    </div>
+                    <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5">
+                      <button
+                        type="button"
+                        disabled={busyAction === "optimize" || !config}
+                        onClick={() => void handleEngineChange("llama.cpp")}
+                        className={`rounded-md px-3 py-1.5 text-[11px] font-semibold ${
+                          selectedEngine === "llama.cpp"
+                            ? "bg-slate-100 text-slate-950"
+                            : "text-slate-300 hover:text-white"
+                        } disabled:opacity-50`}
+                      >
+                        llama.cpp
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction === "optimize" || !config || !qwen4Eligible}
+                        title={
+                          qwen4Eligible
+                            ? "Custom CUDA engine (qwen4-server)"
+                            : "Qwen4 Engine runs single-file Qwen4 GGUF models only"
+                        }
+                        onClick={() => void handleEngineChange("qwen4-engine")}
+                        className={`rounded-md px-3 py-1.5 text-[11px] font-semibold ${
+                          selectedEngine === "qwen4-engine"
+                            ? "bg-cyan-400 text-slate-950"
+                            : "text-slate-300 hover:text-white"
+                        } disabled:cursor-not-allowed disabled:opacity-40`}
+                      >
+                        Qwen4 Engine
+                      </button>
+                    </div>
+                  </div>
+                  {selectedEngine === "qwen4-engine" ? (
+                    <p className="mt-2 text-[11px] text-cyan-200/90">
+                      qwen4-server uses context size, the PLE file, MTP depth (k = 1–3), and reasoning mode.
+                      GPU layers, KV cache, flash attention, and MoE offload stay saved for when you switch back.
+                      {qwen4BinaryMissing
+                        ? " qwen4-server was not found. Build qwen4-engine or set its path under Runtime."
+                        : runtime?.qwen4BinaryPath
+                        ? ` Binary: ${runtime.qwen4BinaryPath}`
+                        : ""}
+                    </p>
+                  ) : selectedModel.isQwen4 && !qwen4Eligible ? (
+                    <p className="mt-2 text-[11px] text-amber-200/90">
+                      This Qwen4 model is sharded. Qwen4 Engine needs one GGUF file, so it stays on llama.cpp.
+                    </p>
+                  ) : (
+                    <p className="mt-2 text-[11px] text-slate-500">
+                      llama-server with the CUDA 13 runtime. Qwen4 Engine is available on single-file Qwen4 models.
+                    </p>
+                  )}
                 </div>
 
                 {errorMsg && (
@@ -1663,15 +1817,23 @@ export function ModelsView({
 
                   <div className="grid grid-cols-2 gap-3 text-xs">
                     <div>
-                      <label className="mb-1 block text-slate-400">Draft N Max (--spec-draft-n-max)</label>
+                      <label className="mb-1 block text-slate-400">
+                        {selectedEngine === "qwen4-engine" ? "MTP depth (--mtp, 1–3)" : "Draft N Max (--spec-draft-n-max)"}
+                      </label>
                       <input
                         type="number"
                         min={1}
-                        max={8}
+                        max={selectedEngine === "qwen4-engine" ? 3 : 8}
                         disabled={!config.mtpEnabled}
                         value={config.mtpDraftNMax}
                         onChange={(e) =>
-                          setConfig({ ...config, mtpDraftNMax: Number(e.target.value) || 2 })
+                          setConfig({
+                            ...config,
+                            mtpDraftNMax:
+                              selectedEngine === "qwen4-engine"
+                                ? Math.max(1, Math.min(3, Number(e.target.value) || 2))
+                                : Number(e.target.value) || 2,
+                          })
                         }
                         className="w-full rounded-lg border border-slate-700 bg-[#080a0f] px-2.5 py-1.5 font-mono text-slate-100 disabled:opacity-40"
                       />
@@ -1985,7 +2147,9 @@ export function ModelsView({
               <div className="rounded-xl border border-slate-800/80 bg-[#0e131d] p-4">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-300">
-                    Generated llama-server CLI Arguments
+                    {selectedEngine === "qwen4-engine"
+                      ? "Generated qwen4-server arguments"
+                      : "Generated llama-server CLI arguments"}
                   </span>
                   <button
                     type="button"

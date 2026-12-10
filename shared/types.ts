@@ -169,6 +169,9 @@ export interface RuntimeStatus {
   binaryFound: boolean;
   binaryPath: string | null;
   binarySource: "custom" | "managed" | "env" | "path" | "missing";
+  qwen4EngineFound?: boolean;
+  qwen4BinaryPath?: string | null;
+  qwen4BinarySource?: "custom" | "bundled" | "env" | "path" | "missing";
   versionString: string | null;
   cudaDevicesDetected: string[];
   cudaRuntimePresent: boolean;
@@ -248,6 +251,7 @@ export interface GgufModelInfo {
   lastBenchmark?: BenchmarkCandidateResult[] | null;
 }
 
+export type InferenceEngine = "llama.cpp" | "qwen4-engine";
 export type KvCacheType = "f16" | "bf16" | "q8_0" | "q4_0";
 export type FlashAttnMode = "on" | "off" | "auto";
 export type MoeOffloadMode = "none" | "all" | "partial";
@@ -270,6 +274,7 @@ export type ThinkingOutputMode =
 export type ContextCompressionMode = "hybrid" | "extractive" | "off";
 
 export interface HostLaunchConfig {
+  engine?: InferenceEngine;
   modelPath: string;
   modelAlias: string;
   port: number;
@@ -334,6 +339,7 @@ export interface VramBreakdown {
 
 export interface OptimizationRequest {
   modelPath: string;
+  engine?: InferenceEngine;
   goal: OptimizationGoal;
   vramBudgetMode: VramBudgetMode;
   headroomMiB?: number;
@@ -376,6 +382,7 @@ export interface BenchmarkCandidateResult {
 export interface BenchmarkStatus {
   running: boolean;
   modelPath: string | null;
+  engine?: InferenceEngine;
   goal: OptimizationGoal;
   currentIndex: number;
   totalCandidates: number;
@@ -416,6 +423,7 @@ export interface AppSettings {
   modelDirs: string[];
   ngramDirs: string[];
   customLlamaServerPath: string | null;
+  customQwen4ServerPath?: string | null;
   hostPort: number;
   internalPort: number;
   apiKey: string;
