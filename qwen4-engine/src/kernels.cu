@@ -2198,10 +2198,12 @@ __global__ void k_qk_norm_rope_kvstore(const float* __restrict__ qbuf,
                                        const float* __restrict__ k_norm_w,
                                        float* __restrict__ d_q,
                                        float* __restrict__ d_gate,
-                                       __half* __restrict__ d_k_cache,
-                                       __half* __restrict__ d_v_cache,
+                                       int8_t* const* __restrict__ d_k_pages,
+                                       int8_t* const* __restrict__ d_v_pages,
+                                       __half* const* __restrict__ d_k_scales,
+                                       __half* const* __restrict__ d_v_scales,
                                        const int* __restrict__ d_pos,
-                                       int64_t full_i, int64_t ctx_len,
+                                       int64_t full_i,
                                        int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                        int64_t rope_dim, float rope_base, float eps) {
     const int blk = blockIdx.x;
@@ -2210,9 +2212,9 @@ __global__ void k_qk_norm_rope_kvstore(const float* __restrict__ qbuf,
 
     __shared__ float sh_vec[256];
     __shared__ float sh_warp[8];
+    __shared__ float sh_warp_v[8];
 
     if (blk < n_head) {
-        // Q head: qbuf holds [n_head, 2 * head_dim] where each head is [q(256) | gate(256)]
         const float* q_src = qbuf + blk * (2 * head_dim);
         const float* g_src = q_src + head_dim;
         float v = q_src[tid];
@@ -2278,135 +2280,57 @@ __global__ void k_qk_norm_rope_kvstore(const float* __restrict__ qbuf,
             float x1 = sh_vec[pair + half_rot];
             k_rot = (tid < half_rot) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
         }
-        int64_t cache_off = ((full_i * n_head_kv + kv_h) * ctx_len + (int64_t)pos) * head_dim + tid;
-        d_k_cache[cache_off] = __float2half(k_rot);
-        d_v_cache[cache_off] = __float2half(vv);
+
+        // Quantize K and V per head into paged INT8 + FP16 scale
+        float ak = warp_reduce_max(fabsf(k_rot));
+        float av = warp_reduce_max(fabsf(vv));
+        if ((tid & 31) == 0) {
+            sh_warp[tid >> 5] = ak;
+            sh_warp_v[tid >> 5] = av;
+        }
+        __syncthreads();
+        const int pg = pos >> KV_PAGE_SHIFT;
+        const int in_pg = pos & KV_PAGE_MASK;
+        const int64_t sc_off = (full_i * n_head_kv + kv_h) * (int64_t)KV_PAGE_TOKENS + in_pg;
+        if (tid < 32) {
+            float mk = warp_reduce_max((tid < 8) ? sh_warp[tid] : 0.0f);
+            float mv = warp_reduce_max((tid < 8) ? sh_warp_v[tid] : 0.0f);
+            if (tid == 0) {
+                float k_sc_f = (mk > 0.0f) ? fmaxf(mk / 127.0f, 1e-6f) : 1.0f;
+                float v_sc_f = (mv > 0.0f) ? fmaxf(mv / 127.0f, 1e-6f) : 1.0f;
+                __half k_sc_h = __float2half(k_sc_f);
+                __half v_sc_h = __float2half(v_sc_f);
+                float hk = __half2float(k_sc_h);
+                float hv = __half2float(v_sc_h);
+                sh_warp[0]   = (hk > 0.0f) ? (1.0f / hk) : 0.0f;
+                sh_warp_v[0] = (hv > 0.0f) ? (1.0f / hv) : 0.0f;
+                d_k_scales[pg][sc_off] = k_sc_h;
+                d_v_scales[pg][sc_off] = v_sc_h;
+            }
+        }
+        __syncthreads();
+        const float inv_k = sh_warp[0];
+        const float inv_v = sh_warp_v[0];
+        const int8_t k_q = (int8_t)__float2int_rn(fmaxf(-127.0f, fminf(127.0f, k_rot * inv_k)));
+        const int8_t v_q = (int8_t)__float2int_rn(fmaxf(-127.0f, fminf(127.0f, vv * inv_v)));
+        const int64_t d_off = sc_off * head_dim + tid;
+        d_k_pages[pg][d_off] = k_q;
+        d_v_pages[pg][d_off] = v_q;
     }
 }
 
 void qk_norm_rope_kvstore_cuda(const float* qbuf, const float* kbuf, const float* vbuf,
                                const float* q_norm_w, const float* k_norm_w,
                                float* d_q, float* d_gate,
-                               __half* d_k_cache, __half* d_v_cache,
-                               const int* d_pos, int64_t full_i, int64_t ctx_len,
+                               int8_t* const* d_k_pages, int8_t* const* d_v_pages,
+                               __half* const* d_k_scales, __half* const* d_v_scales,
+                               const int* d_pos, int64_t full_i,
                                int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                int64_t rope_dim, float rope_base, float eps, cudaStream_t s) {
     k_qk_norm_rope_kvstore<<<(unsigned)(n_head + n_head_kv), (unsigned)head_dim, 0, s>>>(
-        qbuf, kbuf, vbuf, q_norm_w, k_norm_w, d_q, d_gate, d_k_cache, d_v_cache,
-        d_pos, full_i, ctx_len, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps);
-}
-
-// Online-Softmax FlashDecoding GQA + Sigmoid Gate + Q8_1 Quantization
-// Grid: n_head = 16 blocks, Block: 256 threads (8 warps). Fixed head_dim = 256 (8 dims/lane).
-__global__ void k_attn_decode_gqa_gated_q8(const float* __restrict__ d_q,
-                                           const float* __restrict__ d_gate,
-                                           const __half* __restrict__ d_k_cache,
-                                           const __half* __restrict__ d_v_cache,
-                                           float* __restrict__ d_out,
-                                           BlockQ8_1* __restrict__ d_out_q8,
-                                           const int* __restrict__ d_pos,
-                                           int64_t full_i, int64_t ctx_len,
-                                           int64_t n_head, int64_t n_head_kv, int64_t head_dim,
-                                           float scale) {
-    const int head = blockIdx.x;
-    const int tid = threadIdx.x; // 0..255
-    const int warp = tid >> 5;   // 0..7
-    const int lane = tid & 31;   // 0..31
-
-    const int seq_len = (*d_pos) + 1;
-    const int kv_group = (int)(n_head / n_head_kv);
-    const int kv_h = head / kv_group;
-
-    const int64_t kv_base = (full_i * n_head_kv + kv_h) * ctx_len * head_dim;
-    const __half* kc = d_k_cache + kv_base;
-    const __half* vc = d_v_cache + kv_base;
-
-    // Each lane in a warp holds 8 dims of q: lane*8 .. lane*8 + 7 (4 half2 loads = 16 bytes!)
-    const float4* q4 = (const float4*)(d_q + head * head_dim);
-    float4 q_lo = q4[lane * 2 + 0];
-    float4 q_hi = q4[lane * 2 + 1];
-
-    float m = -1e30f;
-    float l = 0.0f;
-    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-
-    for (int t = warp; t < seq_len; t += 8) {
-        const half2* k2 = (const half2*)(kc + (int64_t)t * head_dim + lane * 8);
-        const half2* v2 = (const half2*)(vc + (int64_t)t * head_dim + lane * 8);
-        float2 kf0 = __half22float2(k2[0]);
-        float2 kf1 = __half22float2(k2[1]);
-        float2 kf2 = __half22float2(k2[2]);
-        float2 kf3 = __half22float2(k2[3]);
-
-        float dot = q_lo.x * kf0.x + q_lo.y * kf0.y + q_lo.z * kf1.x + q_lo.w * kf1.y +
-                    q_hi.x * kf2.x + q_hi.y * kf2.y + q_hi.z * kf3.x + q_hi.w * kf3.y;
-        float score = warp_reduce_sum(dot) * scale;
-
-        float m_new = fmaxf(m, score);
-        float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
-        float p = expf(score - m_new);
-        l = l * alpha + p;
-        m = m_new;
-
-        float2 vf0 = __half22float2(v2[0]);
-        float2 vf1 = __half22float2(v2[1]);
-        float2 vf2 = __half22float2(v2[2]);
-        float2 vf3 = __half22float2(v2[3]);
-        o[0] = o[0] * alpha + p * vf0.x;
-        o[1] = o[1] * alpha + p * vf0.y;
-        o[2] = o[2] * alpha + p * vf1.x;
-        o[3] = o[3] * alpha + p * vf1.y;
-        o[4] = o[4] * alpha + p * vf2.x;
-        o[5] = o[5] * alpha + p * vf2.y;
-        o[6] = o[6] * alpha + p * vf3.x;
-        o[7] = o[7] * alpha + p * vf3.y;
-    }
-
-    __shared__ float sh_m[8];
-    __shared__ float sh_l[8];
-    __shared__ float sh_o[8][256];
-
-    if (lane == 0) {
-        sh_m[warp] = m;
-        sh_l[warp] = l;
-    }
-    #pragma unroll
-    for (int k = 0; k < 8; ++k) sh_o[warp][lane * 8 + k] = o[k];
-    __syncthreads();
-
-    // All 256 threads reduce 1 dimension each across the 8 warps!
-    float m_all = -1e30f;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        if (sh_l[w] > 0.0f) m_all = fmaxf(m_all, sh_m[w]);
-    }
-    float l_all = 0.0f;
-    float acc = 0.0f;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        if (sh_l[w] > 0.0f) {
-            float ws = expf(sh_m[w] - m_all);
-            l_all += sh_l[w] * ws;
-            acc += sh_o[w][tid] * ws;
-        }
-    }
-    float out_val = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
-    float g = d_gate[head * head_dim + tid];
-    out_val *= 1.0f / (1.0f + expf(-g));
-
-    d_out[head * head_dim + tid] = out_val;
-    quantize_warp_q8_1(out_val, d_out_q8 + head * 8 + warp, lane);
-}
-
-void attn_decode_gqa_gated_q8_cuda(const float* d_q, const float* d_gate,
-                                   const __half* d_k_cache, const __half* d_v_cache,
-                                   float* d_out, BlockQ8_1* d_out_q8,
-                                   const int* d_pos, int64_t full_i, int64_t ctx_len,
-                                   int64_t n_head, int64_t n_head_kv, int64_t head_dim,
-                                   float scale, cudaStream_t s) {
-    k_attn_decode_gqa_gated_q8<<<(unsigned)n_head, (unsigned)head_dim, 0, s>>>(
-        d_q, d_gate, d_k_cache, d_v_cache, d_out, d_out_q8, d_pos,
-        full_i, ctx_len, n_head, n_head_kv, head_dim, scale);
+        qbuf, kbuf, vbuf, q_norm_w, k_norm_w, d_q, d_gate,
+        d_k_pages, d_v_pages, d_k_scales, d_v_scales,
+        d_pos, full_i, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps);
 }
 
 __global__ void k_qk_norm_rope_kvstore_batch(const float* __restrict__ qbuf,
@@ -2416,10 +2340,12 @@ __global__ void k_qk_norm_rope_kvstore_batch(const float* __restrict__ qbuf,
                                              const float* __restrict__ k_norm_w,
                                              float* __restrict__ d_q,
                                              float* __restrict__ d_gate,
-                                             __half* __restrict__ d_k_cache,
-                                             __half* __restrict__ d_v_cache,
+                                             int8_t* const* __restrict__ d_k_pages,
+                                             int8_t* const* __restrict__ d_v_pages,
+                                             __half* const* __restrict__ d_k_scales,
+                                             __half* const* __restrict__ d_v_scales,
                                              const int* __restrict__ d_pos,
-                                             int64_t full_i, int64_t ctx_len,
+                                             int64_t full_i,
                                              int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                              int64_t rope_dim, float rope_base, float eps) {
     const int blk = blockIdx.x;
@@ -2429,6 +2355,7 @@ __global__ void k_qk_norm_rope_kvstore_batch(const float* __restrict__ qbuf,
 
     __shared__ float sh_vec[256];
     __shared__ float sh_warp[8];
+    __shared__ float sh_warp_v[8];
 
     const int64_t qdim = n_head * head_dim;
     const int64_t kvdim = n_head_kv * head_dim;
@@ -2499,55 +2426,105 @@ __global__ void k_qk_norm_rope_kvstore_batch(const float* __restrict__ qbuf,
             float x1 = sh_vec[pair + half_rot];
             k_rot = (tid < half_rot) ? (x0 * c - x1 * sn) : (x0 * sn + x1 * c);
         }
-        int64_t cache_off = ((full_i * n_head_kv + kv_h) * ctx_len + (int64_t)pos) * head_dim + tid;
-        d_k_cache[cache_off] = __float2half(k_rot);
-        d_v_cache[cache_off] = __float2half(vv);
+
+        float ak = warp_reduce_max(fabsf(k_rot));
+        float av = warp_reduce_max(fabsf(vv));
+        if ((tid & 31) == 0) {
+            sh_warp[tid >> 5] = ak;
+            sh_warp_v[tid >> 5] = av;
+        }
+        __syncthreads();
+        const int pg = pos >> KV_PAGE_SHIFT;
+        const int in_pg = pos & KV_PAGE_MASK;
+        const int64_t sc_off = (full_i * n_head_kv + kv_h) * (int64_t)KV_PAGE_TOKENS + in_pg;
+        if (tid < 32) {
+            float mk = warp_reduce_max((tid < 8) ? sh_warp[tid] : 0.0f);
+            float mv = warp_reduce_max((tid < 8) ? sh_warp_v[tid] : 0.0f);
+            if (tid == 0) {
+                float k_sc_f = (mk > 0.0f) ? fmaxf(mk / 127.0f, 1e-6f) : 1.0f;
+                float v_sc_f = (mv > 0.0f) ? fmaxf(mv / 127.0f, 1e-6f) : 1.0f;
+                __half k_sc_h = __float2half(k_sc_f);
+                __half v_sc_h = __float2half(v_sc_f);
+                float hk = __half2float(k_sc_h);
+                float hv = __half2float(v_sc_h);
+                sh_warp[0]   = (hk > 0.0f) ? (1.0f / hk) : 0.0f;
+                sh_warp_v[0] = (hv > 0.0f) ? (1.0f / hv) : 0.0f;
+                d_k_scales[pg][sc_off] = k_sc_h;
+                d_v_scales[pg][sc_off] = v_sc_h;
+            }
+        }
+        __syncthreads();
+        const float inv_k = sh_warp[0];
+        const float inv_v = sh_warp_v[0];
+        const int8_t k_q = (int8_t)__float2int_rn(fmaxf(-127.0f, fminf(127.0f, k_rot * inv_k)));
+        const int8_t v_q = (int8_t)__float2int_rn(fmaxf(-127.0f, fminf(127.0f, vv * inv_v)));
+        const int64_t d_off = sc_off * head_dim + tid;
+        d_k_pages[pg][d_off] = k_q;
+        d_v_pages[pg][d_off] = v_q;
     }
 }
 
 void qk_norm_rope_kvstore_batch_cuda(const float* qbuf, const float* kbuf, const float* vbuf,
                                      const float* q_norm_w, const float* k_norm_w,
                                      float* d_q, float* d_gate,
-                                     __half* d_k_cache, __half* d_v_cache,
-                                     const int* d_pos, int64_t full_i, int64_t ctx_len,
+                                     int8_t* const* d_k_pages, int8_t* const* d_v_pages,
+                                     __half* const* d_k_scales, __half* const* d_v_scales,
+                                     const int* d_pos, int64_t full_i,
                                      int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                      int64_t rope_dim, float rope_base, float eps, int B, cudaStream_t s) {
     if (B <= 1) {
-        qk_norm_rope_kvstore_cuda(qbuf, kbuf, vbuf, q_norm_w, k_norm_w, d_q, d_gate, d_k_cache, d_v_cache,
-                                  d_pos, full_i, ctx_len, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps, s);
+        qk_norm_rope_kvstore_cuda(qbuf, kbuf, vbuf, q_norm_w, k_norm_w, d_q, d_gate,
+                                  d_k_pages, d_v_pages, d_k_scales, d_v_scales,
+                                  d_pos, full_i, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps, s);
         return;
     }
     k_qk_norm_rope_kvstore_batch<<<dim3((unsigned)(n_head + n_head_kv), (unsigned)B), (unsigned)head_dim, 0, s>>>(
-        qbuf, kbuf, vbuf, q_norm_w, k_norm_w, d_q, d_gate, d_k_cache, d_v_cache,
-        d_pos, full_i, ctx_len, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps);
+        qbuf, kbuf, vbuf, q_norm_w, k_norm_w, d_q, d_gate,
+        d_k_pages, d_v_pages, d_k_scales, d_v_scales,
+        d_pos, full_i, n_head, n_head_kv, head_dim, rope_dim, rope_base, eps);
 }
 
-__global__ void k_attn_decode_gqa_gated_q8_batch(const float* __restrict__ d_q,
-                                                 const float* __restrict__ d_gate,
-                                                 const __half* __restrict__ d_k_cache,
-                                                 const __half* __restrict__ d_v_cache,
-                                                 float* __restrict__ d_out,
-                                                 BlockQ8_1* __restrict__ d_out_q8,
-                                                 const int* __restrict__ d_pos,
-                                                 int64_t full_i, int64_t ctx_len,
-                                                 int64_t n_head, int64_t n_head_kv, int64_t head_dim,
-                                                 float scale) {
+// 2-Stage Split-K Paged INT8 FlashDecoding + Sigmoid Gate + Q8_1 Quantization
+// Stage 1 Grid: (n_head, ATTN_SPLITS, B), Block: 256 (8 warps, head_dim = 256, 8 dims/lane)
+__global__ void k_attn_splitk_stage1(const float* __restrict__ d_q,
+                                     const int8_t* const* __restrict__ d_k_pages,
+                                     const int8_t* const* __restrict__ d_v_pages,
+                                     const __half* const* __restrict__ d_k_scales,
+                                     const __half* const* __restrict__ d_v_scales,
+                                     float* __restrict__ d_split_m,
+                                     float* __restrict__ d_split_l,
+                                     float* __restrict__ d_split_o,
+                                     const int* __restrict__ d_pos,
+                                     int64_t full_i,
+                                     int64_t n_head, int64_t n_head_kv, int64_t head_dim,
+                                     float scale) {
     const int head = blockIdx.x;
-    const int b = blockIdx.y;
+    const int split = blockIdx.y;
+    const int b = blockIdx.z;
     const int tid = threadIdx.x; // 0..255
     const int warp = tid >> 5;   // 0..7
     const int lane = tid & 31;   // 0..31
 
     const int seq_len = (*d_pos) + b + 1;
+    const int chunk = (seq_len + ATTN_SPLITS - 1) / ATTN_SPLITS;
+    const int t_beg = split * chunk;
+    const int t_end = min(seq_len, t_beg + chunk);
+    const int64_t split_idx = ((int64_t)b * n_head + head) * ATTN_SPLITS + split;
+
+    if (t_beg >= t_end) {
+        if (tid == 0) {
+            d_split_m[split_idx] = -1e30f;
+            d_split_l[split_idx] = 0.0f;
+        }
+        return;
+    }
+
     const int kv_group = (int)(n_head / n_head_kv);
     const int kv_h = head / kv_group;
-
-    const int64_t kv_base = (full_i * n_head_kv + kv_h) * ctx_len * head_dim;
-    const __half* kc = d_k_cache + kv_base;
-    const __half* vc = d_v_cache + kv_base;
+    const int64_t lh_scale_base = (full_i * n_head_kv + kv_h) * (int64_t)KV_PAGE_TOKENS;
     const int64_t qdim = n_head * head_dim;
 
-    const float4* q4 = (const float4*)(d_q + b * qdim + head * head_dim);
+    const float4* q4 = (const float4*)(d_q + (int64_t)b * qdim + head * head_dim);
     float4 q_lo = q4[lane * 2 + 0];
     float4 q_hi = q4[lane * 2 + 1];
 
@@ -2555,17 +2532,20 @@ __global__ void k_attn_decode_gqa_gated_q8_batch(const float* __restrict__ d_q,
     float l = 0.0f;
     float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    for (int t = warp; t < seq_len; t += 8) {
-        const half2* k2 = (const half2*)(kc + (int64_t)t * head_dim + lane * 8);
-        const half2* v2 = (const half2*)(vc + (int64_t)t * head_dim + lane * 8);
-        float2 kf0 = __half22float2(k2[0]);
-        float2 kf1 = __half22float2(k2[1]);
-        float2 kf2 = __half22float2(k2[2]);
-        float2 kf3 = __half22float2(k2[3]);
+    for (int t = t_beg + warp; t < t_end; t += 8) {
+        const int pg = t >> KV_PAGE_SHIFT;
+        const int in_pg = t & KV_PAGE_MASK;
+        const int64_t sc_off = lh_scale_base + in_pg;
+        const int64_t d_off = sc_off * head_dim + lane * 8;
 
-        float dot = q_lo.x * kf0.x + q_lo.y * kf0.y + q_lo.z * kf1.x + q_lo.w * kf1.y +
-                    q_hi.x * kf2.x + q_hi.y * kf2.y + q_hi.z * kf3.x + q_hi.w * kf3.y;
-        float score = warp_reduce_sum(dot) * scale;
+        const int2 raw_k = *reinterpret_cast<const int2*>(d_k_pages[pg] + d_off);
+        const char4 k0 = *reinterpret_cast<const char4*>(&raw_k.x);
+        const char4 k1 = *reinterpret_cast<const char4*>(&raw_k.y);
+
+        float dot = q_lo.x * (float)k0.x + q_lo.y * (float)k0.y + q_lo.z * (float)k0.z + q_lo.w * (float)k0.w +
+                    q_hi.x * (float)k1.x + q_hi.y * (float)k1.y + q_hi.z * (float)k1.z + q_hi.w * (float)k1.w;
+        float k_sc = __half2float(__ldg(&d_k_scales[pg][sc_off]));
+        float score = warp_reduce_sum(dot) * (scale * k_sc);
 
         float m_new = fmaxf(m, score);
         float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
@@ -2573,18 +2553,18 @@ __global__ void k_attn_decode_gqa_gated_q8_batch(const float* __restrict__ d_q,
         l = l * alpha + p;
         m = m_new;
 
-        float2 vf0 = __half22float2(v2[0]);
-        float2 vf1 = __half22float2(v2[1]);
-        float2 vf2 = __half22float2(v2[2]);
-        float2 vf3 = __half22float2(v2[3]);
-        o[0] = o[0] * alpha + p * vf0.x;
-        o[1] = o[1] * alpha + p * vf0.y;
-        o[2] = o[2] * alpha + p * vf1.x;
-        o[3] = o[3] * alpha + p * vf1.y;
-        o[4] = o[4] * alpha + p * vf2.x;
-        o[5] = o[5] * alpha + p * vf2.y;
-        o[6] = o[6] * alpha + p * vf3.x;
-        o[7] = o[7] * alpha + p * vf3.y;
+        const int2 raw_v = *reinterpret_cast<const int2*>(d_v_pages[pg] + d_off);
+        const char4 v0 = *reinterpret_cast<const char4*>(&raw_v.x);
+        const char4 v1 = *reinterpret_cast<const char4*>(&raw_v.y);
+        float pv = p * __half2float(__ldg(&d_v_scales[pg][sc_off]));
+        o[0] = o[0] * alpha + pv * (float)v0.x;
+        o[1] = o[1] * alpha + pv * (float)v0.y;
+        o[2] = o[2] * alpha + pv * (float)v0.z;
+        o[3] = o[3] * alpha + pv * (float)v0.w;
+        o[4] = o[4] * alpha + pv * (float)v1.x;
+        o[5] = o[5] * alpha + pv * (float)v1.y;
+        o[6] = o[6] * alpha + pv * (float)v1.z;
+        o[7] = o[7] * alpha + pv * (float)v1.w;
     }
 
     __shared__ float sh_m[8];
@@ -2599,43 +2579,100 @@ __global__ void k_attn_decode_gqa_gated_q8_batch(const float* __restrict__ d_q,
     for (int k = 0; k < 8; ++k) sh_o[warp][lane * 8 + k] = o[k];
     __syncthreads();
 
-    float m_all = -1e30f;
+    float m_blk = -1e30f;
     #pragma unroll
     for (int w = 0; w < 8; ++w) {
-        if (sh_l[w] > 0.0f) m_all = fmaxf(m_all, sh_m[w]);
+        if (sh_l[w] > 0.0f) m_blk = fmaxf(m_blk, sh_m[w]);
+    }
+    float l_blk = 0.0f;
+    float o_blk = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        if (sh_l[w] > 0.0f) {
+            float ws = expf(sh_m[w] - m_blk);
+            l_blk += sh_l[w] * ws;
+            o_blk += sh_o[w][tid] * ws;
+        }
+    }
+    if (tid == 0) {
+        d_split_m[split_idx] = m_blk;
+        d_split_l[split_idx] = l_blk;
+    }
+    d_split_o[split_idx * head_dim + tid] = o_blk;
+}
+
+__global__ void k_attn_splitk_stage2(const float* __restrict__ d_split_m,
+                                     const float* __restrict__ d_split_l,
+                                     const float* __restrict__ d_split_o,
+                                     const float* __restrict__ d_gate,
+                                     float* __restrict__ d_out,
+                                     BlockQ8_1* __restrict__ d_out_q8,
+                                     int64_t n_head, int64_t head_dim) {
+    const int head = blockIdx.x;
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x; // 0..255
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int64_t base_split = ((int64_t)b * n_head + head) * ATTN_SPLITS;
+    const int64_t qdim = n_head * head_dim;
+
+    __shared__ float sh_m[ATTN_SPLITS];
+    __shared__ float sh_l[ATTN_SPLITS];
+    if (tid < ATTN_SPLITS) {
+        sh_m[tid] = d_split_m[base_split + tid];
+        sh_l[tid] = d_split_l[base_split + tid];
+    }
+    __syncthreads();
+
+    float m_all = -1e30f;
+    #pragma unroll
+    for (int s = 0; s < ATTN_SPLITS; ++s) {
+        if (sh_l[s] > 0.0f) m_all = fmaxf(m_all, sh_m[s]);
     }
     float l_all = 0.0f;
     float acc = 0.0f;
     #pragma unroll
-    for (int w = 0; w < 8; ++w) {
-        if (sh_l[w] > 0.0f) {
-            float ws = expf(sh_m[w] - m_all);
-            l_all += sh_l[w] * ws;
-            acc += sh_o[w][tid] * ws;
+    for (int s = 0; s < ATTN_SPLITS; ++s) {
+        if (sh_l[s] > 0.0f) {
+            float ws = expf(sh_m[s] - m_all);
+            l_all += sh_l[s] * ws;
+            acc += d_split_o[(base_split + s) * head_dim + tid] * ws;
         }
     }
     float out_val = (l_all > 0.0f) ? (acc / l_all) : 0.0f;
-    float g = d_gate[b * qdim + head * head_dim + tid];
+    float g = d_gate[(int64_t)b * qdim + head * head_dim + tid];
     out_val *= 1.0f / (1.0f + expf(-g));
 
-    d_out[b * qdim + head * head_dim + tid] = out_val;
+    d_out[(int64_t)b * qdim + head * head_dim + tid] = out_val;
     quantize_warp_q8_1(out_val, d_out_q8 + (int64_t)b * (qdim / 32) + head * 8 + warp, lane);
 }
 
+void attn_decode_gqa_gated_q8_cuda(const float* d_q, const float* d_gate,
+                                   const int8_t* const* d_k_pages, const int8_t* const* d_v_pages,
+                                   const __half* const* d_k_scales, const __half* const* d_v_scales,
+                                   float* d_out, BlockQ8_1* d_out_q8,
+                                   float* d_split_m, float* d_split_l, float* d_split_o,
+                                   const int* d_pos, int64_t full_i,
+                                   int64_t n_head, int64_t n_head_kv, int64_t head_dim,
+                                   float scale, cudaStream_t s) {
+    attn_decode_gqa_gated_q8_batch_cuda(d_q, d_gate, d_k_pages, d_v_pages, d_k_scales, d_v_scales,
+                                        d_out, d_out_q8, d_split_m, d_split_l, d_split_o,
+                                        d_pos, full_i, n_head, n_head_kv, head_dim, scale, 1, s);
+}
+
 void attn_decode_gqa_gated_q8_batch_cuda(const float* d_q, const float* d_gate,
-                                         const __half* d_k_cache, const __half* d_v_cache,
+                                         const int8_t* const* d_k_pages, const int8_t* const* d_v_pages,
+                                         const __half* const* d_k_scales, const __half* const* d_v_scales,
                                          float* d_out, BlockQ8_1* d_out_q8,
-                                         const int* d_pos, int64_t full_i, int64_t ctx_len,
+                                         float* d_split_m, float* d_split_l, float* d_split_o,
+                                         const int* d_pos, int64_t full_i,
                                          int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                          float scale, int B, cudaStream_t s) {
-    if (B <= 1) {
-        attn_decode_gqa_gated_q8_cuda(d_q, d_gate, d_k_cache, d_v_cache, d_out, d_out_q8, d_pos,
-                                      full_i, ctx_len, n_head, n_head_kv, head_dim, scale, s);
-        return;
-    }
-    k_attn_decode_gqa_gated_q8_batch<<<dim3((unsigned)n_head, (unsigned)B), (unsigned)head_dim, 0, s>>>(
-        d_q, d_gate, d_k_cache, d_v_cache, d_out, d_out_q8, d_pos,
-        full_i, ctx_len, n_head, n_head_kv, head_dim, scale);
+    k_attn_splitk_stage1<<<dim3((unsigned)n_head, (unsigned)ATTN_SPLITS, (unsigned)B), (unsigned)head_dim, 0, s>>>(
+        d_q, d_k_pages, d_v_pages, d_k_scales, d_v_scales,
+        d_split_m, d_split_l, d_split_o, d_pos, full_i, n_head, n_head_kv, head_dim, scale);
+    k_attn_splitk_stage2<<<dim3((unsigned)n_head, (unsigned)B), (unsigned)head_dim, 0, s>>>(
+        d_split_m, d_split_l, d_split_o, d_gate, d_out, d_out_q8, n_head, head_dim);
 }
 
 // ==================== GatedDeltaNet Linear Attention ====================
@@ -3583,14 +3620,16 @@ void router_topk_batch_cuda(const float* scores, int* out_idx, float* out_w,
 
 // Fused MoE Gate + Up + SwiGLU + Q8_1 quantization directly into out_q8
 // Grid: (moe_inter / 32, k) = (16, 8) = 128 CTAs; Block: (32, 16) = 512 threads (16 warps, 1 row at a time x 2)
-template <GgmlType T>
+template <GgmlType T, bool Cached>
 __global__ void __launch_bounds__(512, 2)
 k_moe_gate_up_swiglu_q8(const void* __restrict__ w_gate,
                         const void* __restrict__ w_up,
                         const BlockQ8_1* __restrict__ x_q8,
                         BlockQ8_1* __restrict__ out_q8,
                         const int* __restrict__ topk_idx,
-                        int64_t moe_inter, int64_t hidden) {
+                        int64_t moe_inter, int64_t hidden,
+                        const uint8_t* const* __restrict__ gate_bases,
+                        const uint8_t* const* __restrict__ up_bases) {
     constexpr int qk = QTraits<T>::qk;
     constexpr int lanes_per_blk = QTraits<T>::qi / QTraits<T>::vdr;
     constexpr int blks_per_warp_iter = 32 / lanes_per_blk;
@@ -3599,9 +3638,18 @@ k_moe_gate_up_swiglu_q8(const void* __restrict__ w_gate,
     __shared__ float sh_act[32];
 
     const int slot = blockIdx.y;
-    const int exp_id = topk_idx[slot];
     const int64_t row_bytes = (int64_t)n_w_blks * QTraits<T>::bs;
-    const int64_t base_off = (int64_t)exp_id * moe_inter * row_bytes;
+    const uint8_t* wg_base;
+    const uint8_t* wu_base;
+    if constexpr (Cached) {
+        wg_base = gate_bases[slot];
+        wu_base = up_bases[slot];
+    } else {
+        const int exp_id = topk_idx[slot];
+        const int64_t base_off = (int64_t)exp_id * moe_inter * row_bytes;
+        wg_base = (const uint8_t*)w_gate + base_off;
+        wu_base = (const uint8_t*)w_up + base_off;
+    }
     const int lane = threadIdx.x;
     const int iqs = QTraits<T>::vdr * (lane % lanes_per_blk);
 
@@ -3609,8 +3657,8 @@ k_moe_gate_up_swiglu_q8(const void* __restrict__ w_gate,
     for (int sub = 0; sub < 2; ++sub) {
         const int64_t row = (int64_t)blockIdx.x * 32 + (int64_t)threadIdx.y * 2 + sub;
         if (row < moe_inter) {
-            const uint8_t* wg_row = (const uint8_t*)w_gate + base_off + row * row_bytes;
-            const uint8_t* wu_row = (const uint8_t*)w_up   + base_off + row * row_bytes;
+            const uint8_t* wg_row = wg_base + row * row_bytes;
+            const uint8_t* wu_row = wu_base + row * row_bytes;
             float ag = 0.f, au = 0.f;
             for (int kbx = lane / lanes_per_blk; kbx < n_w_blks; kbx += blks_per_warp_iter) {
                 const BlockQ8_1* bx = x_q8 + kbx * (qk / 32);
@@ -3635,37 +3683,46 @@ void moe_gate_up_swiglu_q8_cuda(const void* w_gate, GgmlType gate_t,
                                 const void* w_up, GgmlType up_t,
                                 const BlockQ8_1* x_q8, BlockQ8_1* out_q8,
                                 const int* topk_idx, int k,
-                                int64_t moe_inter, int64_t hidden, cudaStream_t s) {
+                                int64_t moe_inter, int64_t hidden, cudaStream_t s,
+                                const uint8_t* const* gate_bases, const uint8_t* const* up_bases) {
     if (gate_t != up_t) {
         fprintf(stderr, "moe_gate_up_swiglu_q8_cuda: gate_t(%d) != up_t(%d)\n", (int)gate_t, (int)up_t);
         return;
     }
     dim3 block(32, 16);
     dim3 grid((unsigned)((moe_inter + 31) / 32), (unsigned)k);
-    switch (gate_t) {
-    case GGML_TYPE_IQ2_XXS: k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ2_XXS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_IQ2_XS:  k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ2_XS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_IQ2_S:   k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ2_S><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_IQ3_XXS: k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ3_XXS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_IQ3_S:   k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ3_S><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_IQ4_XS:  k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ4_XS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_IQ1_M:   k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ1_M><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_Q4_K:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q4_K><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_Q5_K:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q5_K><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_Q6_K:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q6_K><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    case GGML_TYPE_Q8_0:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q8_0><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden); break;
-    default: fprintf(stderr, "moe_gate_up_swiglu_q8_cuda: unsupported type %d\n", (int)gate_t); break;
-    }
+    const bool cached = (gate_bases != nullptr && up_bases != nullptr);
+    auto launch = [&](auto tag) {
+        constexpr bool CACHED = decltype(tag)::value;
+        switch (gate_t) {
+        case GGML_TYPE_IQ2_XXS: k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ2_XXS, CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ2_XS:  k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ2_XS,  CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ2_S:   k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ2_S,   CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ3_XXS: k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ3_XXS, CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ3_S:   k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ3_S,   CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ4_XS:  k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ4_XS,  CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ1_M:   k_moe_gate_up_swiglu_q8<GGML_TYPE_IQ1_M,   CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q4_K:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q4_K,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q5_K:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q5_K,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q6_K:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q6_K,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q8_0:    k_moe_gate_up_swiglu_q8<GGML_TYPE_Q8_0,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, moe_inter, hidden, gate_bases, up_bases); break;
+        default: fprintf(stderr, "moe_gate_up_swiglu_q8_cuda: unsupported type %d\n", (int)gate_t); break;
+        }
+    };
+    if (cached) launch(std::true_type{});
+    else        launch(std::false_type{});
 }
 
-template <GgmlType T>
+template <GgmlType T, bool Cached>
 __global__ void __launch_bounds__(512, 2)
 k_moe_gate_up_swiglu_q8_batch(const void* __restrict__ w_gate,
                               const void* __restrict__ w_up,
                               const BlockQ8_1* __restrict__ x_q8,
                               BlockQ8_1* __restrict__ out_q8,
                               const int* __restrict__ topk_idx,
-                              int k_used, int64_t moe_inter, int64_t hidden) {
+                              int k_used, int64_t moe_inter, int64_t hidden,
+                              const uint8_t* const* __restrict__ gate_bases,
+                              const uint8_t* const* __restrict__ up_bases) {
     constexpr int qk = QTraits<T>::qk;
     constexpr int lanes_per_blk = QTraits<T>::qi / QTraits<T>::vdr;
     constexpr int blks_per_warp_iter = 32 / lanes_per_blk;
@@ -3673,11 +3730,19 @@ k_moe_gate_up_swiglu_q8_batch(const void* __restrict__ w_gate,
     const int n_w_blks = (int)(hidden / qk);
     __shared__ float sh_act[32];
 
-    const int exp_id = topk_idx[(int64_t)blockIdx.z * k_used + blockIdx.y];
+    const int sel = (int)blockIdx.z * k_used + (int)blockIdx.y;
     const int64_t row_bytes = (int64_t)n_w_blks * QTraits<T>::bs;
-    const int64_t base_off = (int64_t)exp_id * moe_inter * row_bytes;
-    const uint8_t* wg_base = (const uint8_t*)w_gate + base_off;
-    const uint8_t* wu_base = (const uint8_t*)w_up   + base_off;
+    const uint8_t* wg_base;
+    const uint8_t* wu_base;
+    if constexpr (Cached) {
+        wg_base = gate_bases[sel];
+        wu_base = up_bases[sel];
+    } else {
+        const int exp_id = topk_idx[sel];
+        const int64_t base_off = (int64_t)exp_id * moe_inter * row_bytes;
+        wg_base = (const uint8_t*)w_gate + base_off;
+        wu_base = (const uint8_t*)w_up + base_off;
+    }
     const int lane = threadIdx.x;
     const int iqs = QTraits<T>::vdr * (lane % lanes_per_blk);
     const BlockQ8_1* xb = x_q8 + (int64_t)blockIdx.z * (hidden / 32);
@@ -3713,9 +3778,11 @@ void moe_gate_up_swiglu_q8_batch_cuda(const void* w_gate, GgmlType gate_t,
                                       const void* w_up, GgmlType up_t,
                                       const BlockQ8_1* x_q8, BlockQ8_1* out_q8,
                                       const int* topk_idx, int k,
-                                      int64_t moe_inter, int64_t hidden, int B, cudaStream_t s) {
+                                      int64_t moe_inter, int64_t hidden, int B, cudaStream_t s,
+                                      const uint8_t* const* gate_bases, const uint8_t* const* up_bases) {
     if (B <= 1) {
-        moe_gate_up_swiglu_q8_cuda(w_gate, gate_t, w_up, up_t, x_q8, out_q8, topk_idx, k, moe_inter, hidden, s);
+        moe_gate_up_swiglu_q8_cuda(w_gate, gate_t, w_up, up_t, x_q8, out_q8, topk_idx, k, moe_inter, hidden, s,
+                                   gate_bases, up_bases);
         return;
     }
     if (gate_t != up_t) {
@@ -3724,20 +3791,26 @@ void moe_gate_up_swiglu_q8_batch_cuda(const void* w_gate, GgmlType gate_t,
     }
     dim3 block(32, 16);
     dim3 grid((unsigned)((moe_inter + 31) / 32), (unsigned)k, (unsigned)B);
-    switch (gate_t) {
-    case GGML_TYPE_IQ2_XXS: k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ2_XXS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_IQ2_XS:  k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ2_XS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_IQ2_S:   k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ2_S><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_IQ3_XXS: k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ3_XXS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_IQ3_S:   k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ3_S><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_IQ4_XS:  k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ4_XS><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_IQ1_M:   k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ1_M><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_Q4_K:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q4_K><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_Q5_K:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q5_K><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_Q6_K:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q6_K><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    case GGML_TYPE_Q8_0:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q8_0><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden); break;
-    default: fprintf(stderr, "moe_gate_up_swiglu_q8_batch_cuda: unsupported type %d\n", (int)gate_t); break;
-    }
+    const bool cached = (gate_bases != nullptr && up_bases != nullptr);
+    auto launch = [&](auto tag) {
+        constexpr bool CACHED = decltype(tag)::value;
+        switch (gate_t) {
+        case GGML_TYPE_IQ2_XXS: k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ2_XXS, CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ2_XS:  k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ2_XS,  CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ2_S:   k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ2_S,   CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ3_XXS: k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ3_XXS, CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ3_S:   k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ3_S,   CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ4_XS:  k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ4_XS,  CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_IQ1_M:   k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_IQ1_M,   CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q4_K:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q4_K,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q5_K:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q5_K,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q6_K:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q6_K,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        case GGML_TYPE_Q8_0:    k_moe_gate_up_swiglu_q8_batch<GGML_TYPE_Q8_0,    CACHED><<<grid, block, 0, s>>>(w_gate, w_up, x_q8, out_q8, topk_idx, k, moe_inter, hidden, gate_bases, up_bases); break;
+        default: fprintf(stderr, "moe_gate_up_swiglu_q8_batch_cuda: unsupported type %d\n", (int)gate_t); break;
+        }
+    };
+    if (cached) launch(std::true_type{});
+    else        launch(std::false_type{});
 }
 
 // Fused shared expert Gate + Up + SwiGLU + scalar gate sigmoid + Q8_1 quantization directly into out_q8
@@ -3942,7 +4015,7 @@ void shexp_gate_up_swiglu_q8_batch_cuda(const void* w_gate, GgmlType gate_t,
 // Fused MoE Down (8 experts weighted) + Shared Expert Down * gate + HC post-combine (4 streams)
 // act_q8 layout: [k * (moe_inter/32) | (moe_inter/32)] BlockQ8_1 blocks (contiguous 9 * 16 = 144 blocks)
 // Grid: hidden / 4 = 512 CTAs; Block: (32, 4) = 128 threads (1 warp/row), zero dynamic SMEM.
-template <GgmlType T_EXPS, GgmlType T_SHEXP>
+template <GgmlType T_EXPS, GgmlType T_SHEXP, bool Cached>
 __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps,
                                             const void* __restrict__ w_down_shexp,
                                             const BlockQ8_1* __restrict__ act_q8,
@@ -3951,7 +4024,8 @@ __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps
                                             const float* __restrict__ shexp_gate,
                                             float* __restrict__ d_hc,
                                             const float* __restrict__ d_hc_inj_w,
-                                            int k, int64_t moe_inter, int64_t hidden, int64_t hc) {
+                                            int k, int64_t moe_inter, int64_t hidden, int64_t hc,
+                                            const uint8_t* const* __restrict__ down_bases) {
     constexpr int qk_e = QTraits<T_EXPS>::qk;
     constexpr int lpb_e = QTraits<T_EXPS>::qi / QTraits<T_EXPS>::vdr;
     constexpr int qk_s = QTraits<T_SHEXP>::qk;
@@ -3962,6 +4036,7 @@ __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps
     const int n_w_blks_s = (int)(moe_inter / qk_s);
 
     __shared__ int sh_exp[16];
+    __shared__ const uint8_t* sh_down[16];
     __shared__ float sh_w[16];
     __shared__ float sh_inj[8];
     __shared__ float sh_sg;
@@ -3970,6 +4045,7 @@ __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps
     if (tid_flat < k && tid_flat < 16) {
         sh_exp[tid_flat] = topk_idx[tid_flat];
         sh_w[tid_flat] = topk_w[tid_flat];
+        if constexpr (Cached) sh_down[tid_flat] = down_bases[tid_flat];
     }
     if (tid_flat < hc && tid_flat < 8) {
         sh_inj[tid_flat] = d_hc_inj_w[tid_flat];
@@ -4000,7 +4076,7 @@ __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps
             const int slot = s + pair_half;
             const int exp_id = sh_exp[slot];
             const float w_slot = sh_w[slot];
-            const uint8_t* wrow = we8 + (int64_t)exp_id * exp_stride_e;
+            const uint8_t* wrow = Cached ? sh_down[slot] + row * row_bytes_e : we8 + (int64_t)exp_id * exp_stride_e;
             const BlockQ8_1* bx = act_q8 + slot * n_q8_per_slot + kbx * (qk_e / 32);
             total += QTraits<T_EXPS>::vec_dot(wrow, bx, kbx, iqs) * w_slot;
         }
@@ -4013,7 +4089,7 @@ __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps
             const int slot = s + pair_half;
             const int exp_id = sh_exp[slot];
             const float w_slot = sh_w[slot];
-            const uint8_t* wrow = we8 + (int64_t)exp_id * exp_stride_e;
+            const uint8_t* wrow = Cached ? sh_down[slot] + row * row_bytes_e : we8 + (int64_t)exp_id * exp_stride_e;
             const BlockQ8_1* bx = act_q8 + slot * n_q8_per_slot + kbx * (qk_e / 32);
             total += QTraits<T_EXPS>::vec_dot(wrow, bx, kbx, iqs) * w_slot;
         }
@@ -4023,7 +4099,7 @@ __global__ void k_moe_down_shexp_hc_combine(const void* __restrict__ w_down_exps
         for (int slot = 0; slot < k; ++slot) {
             const int exp_id = sh_exp[slot];
             const float w_slot = sh_w[slot];
-            const uint8_t* wrow = we8 + (int64_t)exp_id * exp_stride_e;
+            const uint8_t* wrow = Cached ? sh_down[slot] + row * row_bytes_e : we8 + (int64_t)exp_id * exp_stride_e;
             float part = 0.f;
             for (int kbx = lane / lpb_e; kbx < n_w_blks_e; kbx += bpi) {
                 const BlockQ8_1* bx = act_q8 + slot * n_q8_per_slot + kbx * (qk_e / 32);
@@ -4070,40 +4146,45 @@ void moe_down_shexp_hc_combine_cuda(const void* w_down_exps, GgmlType down_t,
                                     const float* shexp_gate,
                                     float* d_hc, const float* d_hc_inj_w,
                                     int k, int64_t moe_inter, int64_t hidden,
-                                    int64_t hc, cudaStream_t s) {
-    if (shexp_t == GGML_TYPE_Q4_K && down_t == GGML_TYPE_Q4_K) {
-        dim3 block(32, 4);
-        dim3 grid((unsigned)((hidden + 3) / 4));
-        k_moe_down_shexp_hc_combine<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K><<<grid, block, 0, s>>>(
-            w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc);
-        return;
-    }
-    if (shexp_t != GGML_TYPE_Q8_0) {
-        fprintf(stderr, "moe_down_shexp_hc_combine_cuda: expected Q8_0 shexp, got %d\n", (int)shexp_t);
-        return;
-    }
+                                    int64_t hc, cudaStream_t s,
+                                    const uint8_t* const* down_bases) {
     dim3 block(32, 4);
     dim3 grid((unsigned)((hidden + 3) / 4));
-    #define LAUNCH_MD(TE) k_moe_down_shexp_hc_combine<TE, GGML_TYPE_Q8_0><<<grid, block, 0, s>>>( \
-        w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc)
-    switch (down_t) {
-    case GGML_TYPE_IQ2_XXS: LAUNCH_MD(GGML_TYPE_IQ2_XXS); break;
-    case GGML_TYPE_IQ2_XS:  LAUNCH_MD(GGML_TYPE_IQ2_XS); break;
-    case GGML_TYPE_IQ2_S:   LAUNCH_MD(GGML_TYPE_IQ2_S); break;
-    case GGML_TYPE_IQ3_XXS: LAUNCH_MD(GGML_TYPE_IQ3_XXS); break;
-    case GGML_TYPE_IQ3_S:   LAUNCH_MD(GGML_TYPE_IQ3_S); break;
-    case GGML_TYPE_IQ4_XS:  LAUNCH_MD(GGML_TYPE_IQ4_XS); break;
-    case GGML_TYPE_IQ1_M:   LAUNCH_MD(GGML_TYPE_IQ1_M); break;
-    case GGML_TYPE_Q4_K:    LAUNCH_MD(GGML_TYPE_Q4_K); break;
-    case GGML_TYPE_Q5_K:    LAUNCH_MD(GGML_TYPE_Q5_K); break;
-    case GGML_TYPE_Q6_K:    LAUNCH_MD(GGML_TYPE_Q6_K); break;
-    case GGML_TYPE_Q8_0:    LAUNCH_MD(GGML_TYPE_Q8_0); break;
-    default: fprintf(stderr, "moe_down_shexp_hc_combine_cuda: unsupported down_t %d\n", (int)down_t); break;
-    }
-    #undef LAUNCH_MD
+    const bool cached = (down_bases != nullptr);
+    auto launch = [&](auto tag) {
+        constexpr bool CACHED = decltype(tag)::value;
+        if (shexp_t == GGML_TYPE_Q4_K && down_t == GGML_TYPE_Q4_K) {
+            k_moe_down_shexp_hc_combine<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, CACHED><<<grid, block, 0, s>>>(
+                w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc, down_bases);
+            return;
+        }
+        if (shexp_t != GGML_TYPE_Q8_0) {
+            fprintf(stderr, "moe_down_shexp_hc_combine_cuda: expected Q8_0 shexp, got %d\n", (int)shexp_t);
+            return;
+        }
+        #define LAUNCH_MD(TE) k_moe_down_shexp_hc_combine<TE, GGML_TYPE_Q8_0, CACHED><<<grid, block, 0, s>>>( \
+            w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc, down_bases)
+        switch (down_t) {
+        case GGML_TYPE_IQ2_XXS: LAUNCH_MD(GGML_TYPE_IQ2_XXS); break;
+        case GGML_TYPE_IQ2_XS:  LAUNCH_MD(GGML_TYPE_IQ2_XS); break;
+        case GGML_TYPE_IQ2_S:   LAUNCH_MD(GGML_TYPE_IQ2_S); break;
+        case GGML_TYPE_IQ3_XXS: LAUNCH_MD(GGML_TYPE_IQ3_XXS); break;
+        case GGML_TYPE_IQ3_S:   LAUNCH_MD(GGML_TYPE_IQ3_S); break;
+        case GGML_TYPE_IQ4_XS:  LAUNCH_MD(GGML_TYPE_IQ4_XS); break;
+        case GGML_TYPE_IQ1_M:   LAUNCH_MD(GGML_TYPE_IQ1_M); break;
+        case GGML_TYPE_Q4_K:    LAUNCH_MD(GGML_TYPE_Q4_K); break;
+        case GGML_TYPE_Q5_K:    LAUNCH_MD(GGML_TYPE_Q5_K); break;
+        case GGML_TYPE_Q6_K:    LAUNCH_MD(GGML_TYPE_Q6_K); break;
+        case GGML_TYPE_Q8_0:    LAUNCH_MD(GGML_TYPE_Q8_0); break;
+        default: fprintf(stderr, "moe_down_shexp_hc_combine_cuda: unsupported down_t %d\n", (int)down_t); break;
+        }
+        #undef LAUNCH_MD
+    };
+    if (cached) launch(std::true_type{});
+    else        launch(std::false_type{});
 }
 
-template <GgmlType T_EXPS, GgmlType T_SHEXP>
+template <GgmlType T_EXPS, GgmlType T_SHEXP, bool Cached>
 __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_down_exps,
                                                   const void* __restrict__ w_down_shexp,
                                                   const BlockQ8_1* __restrict__ act_q8,
@@ -4112,7 +4193,8 @@ __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_dow
                                                   const float* __restrict__ shexp_gate,
                                                   float* __restrict__ d_hc,
                                                   const float* __restrict__ d_hc_inj_w,
-                                                  int k, int64_t moe_inter, int64_t hidden, int64_t hc) {
+                                                  int k, int64_t moe_inter, int64_t hidden, int64_t hc,
+                                                  const uint8_t* const* __restrict__ down_bases) {
     constexpr int qk_e = QTraits<T_EXPS>::qk;
     constexpr int lpb_e = QTraits<T_EXPS>::qi / QTraits<T_EXPS>::vdr;
     constexpr int qk_s = QTraits<T_SHEXP>::qk;
@@ -4130,6 +4212,7 @@ __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_dow
     const float* d_hc_inj_b = d_hc_inj_w + (int64_t)b * hc;
 
     __shared__ int sh_exp[16];
+    __shared__ const uint8_t* sh_down[16];
     __shared__ float sh_w[16];
     __shared__ float sh_inj[8];
     __shared__ float sh_sg;
@@ -4138,6 +4221,7 @@ __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_dow
     if (tid_flat < k && tid_flat < 16) {
         sh_exp[tid_flat] = topk_idx_b[tid_flat];
         sh_w[tid_flat] = topk_w_b[tid_flat];
+        if constexpr (Cached) sh_down[tid_flat] = down_bases[(int64_t)b * k + tid_flat];
     }
     if (tid_flat < hc && tid_flat < 8) {
         sh_inj[tid_flat] = d_hc_inj_b[tid_flat];
@@ -4167,7 +4251,7 @@ __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_dow
             const int slot = s + pair_half;
             const int exp_id = sh_exp[slot];
             const float w_slot = sh_w[slot];
-            const uint8_t* wrow = we8 + (int64_t)exp_id * exp_stride_e;
+            const uint8_t* wrow = Cached ? sh_down[slot] + row * row_bytes_e : we8 + (int64_t)exp_id * exp_stride_e;
             const BlockQ8_1* bx = act_b + slot * n_q8_per_slot + kbx * (qk_e / 32);
             total += QTraits<T_EXPS>::vec_dot(wrow, bx, kbx, iqs) * w_slot;
         }
@@ -4180,7 +4264,7 @@ __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_dow
             const int slot = s + pair_half;
             const int exp_id = sh_exp[slot];
             const float w_slot = sh_w[slot];
-            const uint8_t* wrow = we8 + (int64_t)exp_id * exp_stride_e;
+            const uint8_t* wrow = Cached ? sh_down[slot] + row * row_bytes_e : we8 + (int64_t)exp_id * exp_stride_e;
             const BlockQ8_1* bx = act_b + slot * n_q8_per_slot + kbx * (qk_e / 32);
             total += QTraits<T_EXPS>::vec_dot(wrow, bx, kbx, iqs) * w_slot;
         }
@@ -4190,7 +4274,7 @@ __global__ void k_moe_down_shexp_hc_combine_batch(const void* __restrict__ w_dow
         for (int slot = 0; slot < k; ++slot) {
             const int exp_id = sh_exp[slot];
             const float w_slot = sh_w[slot];
-            const uint8_t* wrow = we8 + (int64_t)exp_id * exp_stride_e;
+            const uint8_t* wrow = Cached ? sh_down[slot] + row * row_bytes_e : we8 + (int64_t)exp_id * exp_stride_e;
             float part = 0.f;
             for (int kbx = lane / lpb_e; kbx < n_w_blks_e; kbx += bpi) {
                 const BlockQ8_1* bx = act_b + slot * n_q8_per_slot + kbx * (qk_e / 32);
@@ -4236,43 +4320,48 @@ void moe_down_shexp_hc_combine_batch_cuda(const void* w_down_exps, GgmlType down
                                           const float* shexp_gate,
                                           float* d_hc, const float* d_hc_inj_w,
                                           int k, int64_t moe_inter, int64_t hidden,
-                                          int64_t hc, int B, cudaStream_t s) {
+                                          int64_t hc, int B, cudaStream_t s,
+                                          const uint8_t* const* down_bases) {
     if (B <= 1) {
         moe_down_shexp_hc_combine_cuda(w_down_exps, down_t, w_down_shexp, shexp_t,
                                        act_q8, topk_idx, topk_w, shexp_gate,
-                                       d_hc, d_hc_inj_w, k, moe_inter, hidden, hc, s);
-        return;
-    }
-    if (shexp_t == GGML_TYPE_Q4_K && down_t == GGML_TYPE_Q4_K) {
-        dim3 block(32, 4);
-        dim3 grid((unsigned)((hidden + 3) / 4), (unsigned)B);
-        k_moe_down_shexp_hc_combine_batch<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K><<<grid, block, 0, s>>>(
-            w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc);
-        return;
-    }
-    if (shexp_t != GGML_TYPE_Q8_0) {
-        fprintf(stderr, "moe_down_shexp_hc_combine_batch_cuda: expected Q8_0 shexp, got %d\n", (int)shexp_t);
+                                       d_hc, d_hc_inj_w, k, moe_inter, hidden, hc, s, down_bases);
         return;
     }
     dim3 block(32, 4);
     dim3 grid((unsigned)((hidden + 3) / 4), (unsigned)B);
-    #define LAUNCH_MDB(TE) k_moe_down_shexp_hc_combine_batch<TE, GGML_TYPE_Q8_0><<<grid, block, 0, s>>>( \
-        w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc)
-    switch (down_t) {
-    case GGML_TYPE_IQ2_XXS: LAUNCH_MDB(GGML_TYPE_IQ2_XXS); break;
-    case GGML_TYPE_IQ2_XS:  LAUNCH_MDB(GGML_TYPE_IQ2_XS); break;
-    case GGML_TYPE_IQ2_S:   LAUNCH_MDB(GGML_TYPE_IQ2_S); break;
-    case GGML_TYPE_IQ3_XXS: LAUNCH_MDB(GGML_TYPE_IQ3_XXS); break;
-    case GGML_TYPE_IQ3_S:   LAUNCH_MDB(GGML_TYPE_IQ3_S); break;
-    case GGML_TYPE_IQ4_XS:  LAUNCH_MDB(GGML_TYPE_IQ4_XS); break;
-    case GGML_TYPE_IQ1_M:   LAUNCH_MDB(GGML_TYPE_IQ1_M); break;
-    case GGML_TYPE_Q4_K:    LAUNCH_MDB(GGML_TYPE_Q4_K); break;
-    case GGML_TYPE_Q5_K:    LAUNCH_MDB(GGML_TYPE_Q5_K); break;
-    case GGML_TYPE_Q6_K:    LAUNCH_MDB(GGML_TYPE_Q6_K); break;
-    case GGML_TYPE_Q8_0:    LAUNCH_MDB(GGML_TYPE_Q8_0); break;
-    default: fprintf(stderr, "moe_down_shexp_hc_combine_batch_cuda: unsupported down_t %d\n", (int)down_t); break;
-    }
-    #undef LAUNCH_MDB
+    const bool cached = (down_bases != nullptr);
+    auto launch = [&](auto tag) {
+        constexpr bool CACHED = decltype(tag)::value;
+        if (shexp_t == GGML_TYPE_Q4_K && down_t == GGML_TYPE_Q4_K) {
+            k_moe_down_shexp_hc_combine_batch<GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, CACHED><<<grid, block, 0, s>>>(
+                w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc, down_bases);
+            return;
+        }
+        if (shexp_t != GGML_TYPE_Q8_0) {
+            fprintf(stderr, "moe_down_shexp_hc_combine_batch_cuda: expected Q8_0 shexp, got %d\n", (int)shexp_t);
+            return;
+        }
+        #define LAUNCH_MDB(TE) k_moe_down_shexp_hc_combine_batch<TE, GGML_TYPE_Q8_0, CACHED><<<grid, block, 0, s>>>( \
+            w_down_exps, w_down_shexp, act_q8, topk_idx, topk_w, shexp_gate, d_hc, d_hc_inj_w, k, moe_inter, hidden, hc, down_bases)
+        switch (down_t) {
+        case GGML_TYPE_IQ2_XXS: LAUNCH_MDB(GGML_TYPE_IQ2_XXS); break;
+        case GGML_TYPE_IQ2_XS:  LAUNCH_MDB(GGML_TYPE_IQ2_XS); break;
+        case GGML_TYPE_IQ2_S:   LAUNCH_MDB(GGML_TYPE_IQ2_S); break;
+        case GGML_TYPE_IQ3_XXS: LAUNCH_MDB(GGML_TYPE_IQ3_XXS); break;
+        case GGML_TYPE_IQ3_S:   LAUNCH_MDB(GGML_TYPE_IQ3_S); break;
+        case GGML_TYPE_IQ4_XS:  LAUNCH_MDB(GGML_TYPE_IQ4_XS); break;
+        case GGML_TYPE_IQ1_M:   LAUNCH_MDB(GGML_TYPE_IQ1_M); break;
+        case GGML_TYPE_Q4_K:    LAUNCH_MDB(GGML_TYPE_Q4_K); break;
+        case GGML_TYPE_Q5_K:    LAUNCH_MDB(GGML_TYPE_Q5_K); break;
+        case GGML_TYPE_Q6_K:    LAUNCH_MDB(GGML_TYPE_Q6_K); break;
+        case GGML_TYPE_Q8_0:    LAUNCH_MDB(GGML_TYPE_Q8_0); break;
+        default: fprintf(stderr, "moe_down_shexp_hc_combine_batch_cuda: unsupported down_t %d\n", (int)down_t); break;
+        }
+        #undef LAUNCH_MDB
+    };
+    if (cached) launch(std::true_type{});
+    else        launch(std::false_type{});
 }
 
 // ==================== 2-Stage Parallel Argmax ====================
@@ -4425,6 +4514,170 @@ __global__ void k_argmax_stage2_batch(const float* __restrict__ tmp_vals, const 
     }
 }
 
+__device__ void stage_copy(const uint8_t* src, uint8_t* dst_a, uint8_t* dst_b, int64_t n, bool two) {
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    const bool vec = ((uintptr_t)src % 16u) == 0 && ((uintptr_t)dst_a % 16u) == 0 &&
+                     (!two || ((uintptr_t)dst_b % 16u) == 0) && (n % 16) == 0;
+    if (vec) {
+        const int64_t n16 = n >> 4;
+        const uint4* s4 = reinterpret_cast<const uint4*>(src);
+        uint4* a4 = reinterpret_cast<uint4*>(dst_a);
+        uint4* b4 = two ? reinterpret_cast<uint4*>(dst_b) : nullptr;
+        for (int64_t i = tid; i < n16; i += nt) {
+            uint4 v = s4[i];
+            a4[i] = v;
+            if (two) b4[i] = v;
+        }
+        return;
+    }
+    for (int64_t i = tid; i < n; i += nt) {
+        uint8_t v = src[i];
+        dst_a[i] = v;
+        if (two) dst_b[i] = v;
+    }
+}
+
+// Parallel fast-hit check (1 barrier total on 100% cache hit), 2-chance CLOCK-LRU eviction, and batch deduplication.
+__global__ void k_stage_experts(const int* __restrict__ topk,
+                                const uint8_t* __restrict__ src_gate,
+                                const uint8_t* __restrict__ src_up,
+                                const uint8_t* __restrict__ src_down,
+                                uint8_t* __restrict__ cache,
+                                int* __restrict__ table,
+                                int* __restrict__ slot_key,
+                                uint8_t* __restrict__ ref_bit,
+                                int* __restrict__ clock,
+                                const uint8_t** __restrict__ gate_ptrs,
+                                const uint8_t** __restrict__ up_ptrs,
+                                const uint8_t** __restrict__ down_ptrs,
+                                int layer, int n_experts, int k, int B, int n_slots,
+                                int64_t slot_span, int64_t up_off, int64_t down_off,
+                                int64_t gate_bytes, int64_t up_bytes, int64_t down_bytes) {
+    const int tid = threadIdx.x;
+    const int n = B * k; // <= 32 for MAX_BATCH=4, k=8
+    __shared__ int sh_exp[32];
+    __shared__ int sh_key[32];
+    __shared__ int sh_slot[32];
+    __shared__ int sh_miss[32];
+    __shared__ int sh_any_miss;
+
+    if (tid < 32) {
+        int e = 0;
+        int key = 0;
+        int sl = -1;
+        bool hit = true;
+        if (tid < n) {
+            e = topk[tid];
+            if (e < 0 || e >= n_experts) e = 0;
+            key = layer * n_experts + e;
+            sl = table[key];
+            hit = (sl >= 0 && sl < n_slots && slot_key[sl] == key);
+            if (hit) {
+                ref_bit[sl] = 1;
+                uint8_t* cache_g = cache + (int64_t)sl * slot_span;
+                gate_ptrs[tid] = cache_g;
+                up_ptrs[tid]   = cache_g + up_off;
+                down_ptrs[tid] = cache_g + down_off;
+            }
+        }
+        sh_exp[tid] = e;
+        sh_key[tid] = key;
+        sh_slot[tid] = hit ? sl : -1;
+        sh_miss[tid] = (tid < n && !hit) ? 1 : 0;
+        unsigned miss_mask = __ballot_sync(0xFFFFFFFFu, (tid < n) && !hit);
+        if (tid == 0) sh_any_miss = (miss_mask != 0u) ? 1 : 0;
+    }
+    __syncthreads();
+    if (!sh_any_miss) return;
+
+    if (tid == 0) {
+        // Pin slots used by hits in this step so they cannot be evicted
+        for (int i = 0; i < n; ++i) {
+            if (sh_slot[i] >= 0) ref_bit[sh_slot[i]] = 2;
+        }
+        int hand = clock[0];
+        if (hand < 0 || hand >= n_slots) hand = 0;
+
+        for (int i = 0; i < n; ++i) {
+            if (!sh_miss[i]) continue;
+            const int key = sh_key[i];
+            int sl = table[key];
+            if (sl >= 0 && sl < n_slots && slot_key[sl] == key) {
+                sh_slot[i] = sl;
+                sh_miss[i] = 0;
+                ref_bit[sl] = 2;
+                uint8_t* cache_g = cache + (int64_t)sl * slot_span;
+                gate_ptrs[i] = cache_g;
+                up_ptrs[i]   = cache_g + up_off;
+                down_ptrs[i] = cache_g + down_off;
+                continue;
+            }
+            int victim = -1;
+            const int max_probe = 2 * n_slots + n + 4;
+            for (int probe = 0; probe < max_probe; ++probe) {
+                uint8_t rb = ref_bit[hand];
+                if (rb == 2) {
+                    // Pinned by current step
+                } else if (rb == 1) {
+                    ref_bit[hand] = 0; // Second chance
+                } else {
+                    victim = hand;
+                    hand = (hand + 1 < n_slots) ? (hand + 1) : 0;
+                    break;
+                }
+                hand = (hand + 1 < n_slots) ? (hand + 1) : 0;
+            }
+            if (victim < 0) {
+                victim = hand;
+                hand = (hand + 1 < n_slots) ? (hand + 1) : 0;
+            }
+            const int old = slot_key[victim];
+            if (old >= 0 && old != key && table[old] == victim) {
+                table[old] = -1;
+            }
+            slot_key[victim] = key;
+            table[key] = victim;
+            ref_bit[victim] = 2;
+            sh_slot[i] = victim;
+
+            uint8_t* cache_g = cache + (int64_t)victim * slot_span;
+            gate_ptrs[i] = cache_g;
+            up_ptrs[i]   = cache_g + up_off;
+            down_ptrs[i] = cache_g + down_off;
+        }
+        clock[0] = hand;
+        for (int i = 0; i < n; ++i) {
+            if (sh_slot[i] >= 0) ref_bit[sh_slot[i]] = 1;
+        }
+    }
+    __syncthreads();
+
+    for (int i = 0; i < n; ++i) {
+        if (!sh_miss[i]) continue;
+        const int exp = sh_exp[i];
+        uint8_t* cache_g = cache + (int64_t)sh_slot[i] * slot_span;
+        stage_copy(src_gate + (int64_t)exp * gate_bytes, cache_g, nullptr, gate_bytes, false);
+        stage_copy(src_up + (int64_t)exp * up_bytes, cache_g + up_off, nullptr, up_bytes, false);
+        stage_copy(src_down + (int64_t)exp * down_bytes, cache_g + down_off, nullptr, down_bytes, false);
+    }
+}
+
+void stage_experts_cuda(const int* topk,
+                        const uint8_t* src_gate, const uint8_t* src_up, const uint8_t* src_down,
+                        uint8_t* cache, int* table, int* slot_key, uint8_t* ref_bit, int* clock,
+                        const uint8_t** gate_ptrs, const uint8_t** up_ptrs, const uint8_t** down_ptrs,
+                        int layer, int n_experts, int k, int B, int n_slots,
+                        int64_t slot_span, int64_t up_off, int64_t down_off,
+                        int64_t gate_bytes, int64_t up_bytes, int64_t down_bytes,
+                        cudaStream_t s) {
+    if (B <= 0 || k <= 0 || n_slots <= 0) return;
+    k_stage_experts<<<1, 1024, 0, s>>>(topk, src_gate, src_up, src_down, cache, table, slot_key, ref_bit, clock,
+                                      gate_ptrs, up_ptrs, down_ptrs,
+                                      layer, n_experts, k, B, n_slots,
+                                      slot_span, up_off, down_off, gate_bytes, up_bytes, down_bytes);
+}
+
 void argmax_batch_cuda(const float* logits, int64_t vocab,
                        float* tmp_vals, int* tmp_idx, int* d_out, int B, cudaStream_t s) {
     if (B <= 1) {
@@ -4433,6 +4686,215 @@ void argmax_batch_cuda(const float* logits, int64_t vocab,
     }
     k_argmax_stage1_batch<<<dim3(256, (unsigned)B), 256, 0, s>>>(logits, vocab, tmp_vals, tmp_idx);
     k_argmax_stage2_batch<<<(unsigned)B, 256, 0, s>>>(tmp_vals, tmp_idx, 256, d_out);
+}
+
+// ==================== Exact 3-Pass Radix Top-K (K <= 64, Graph-Capturable) ====================
+
+__device__ __forceinline__ uint32_t float_to_ordered(float f) {
+    if (isnan(f)) return 0u;
+    if (f == 0.0f) return 0x80000000u;
+    uint32_t u = __float_as_uint(f);
+    uint32_t mask = (uint32_t)(-((int32_t)(u >> 31))) | 0x80000000u;
+    return u ^ mask;
+}
+
+// Per-batch layout in d_scratch: hist[2048] + meta[8]
+// meta: [0]=prefix, [1]=rem, [2]=strict, [3]=strict_pos, [4]=eq_pos, [5]=k_eff
+__global__ void k_topk_init(int* __restrict__ scratch, int64_t vocab) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    int* sc = scratch + (int64_t)b * TOPK_SCRATCH_INTS_PER_B;
+    for (int i = tid; i < 2048; i += 256) sc[i] = 0;
+    if (tid == 0) {
+        int* meta = sc + 2048;
+        int k_eff = (vocab < TOPK_GPU_MAX) ? (int)vocab : TOPK_GPU_MAX;
+        meta[0] = 0;
+        meta[1] = k_eff;
+        meta[2] = 0;
+        meta[3] = 0;
+        meta[4] = 0;
+        meta[5] = k_eff;
+    }
+}
+
+template <int SHIFT, uint32_t MASK, int CHK_SHIFT, int BINS>
+__global__ void k_topk_hist_pass(const float* __restrict__ logits, int64_t vocab, int* __restrict__ scratch) {
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float* lb = logits + (int64_t)b * vocab;
+    int* sc = scratch + (int64_t)b * TOPK_SCRATCH_INTS_PER_B;
+    int* hist = sc;
+    const uint32_t target = (uint32_t)sc[2048];
+
+    __shared__ int sh_h[BINS];
+    for (int i = tid; i < BINS; i += 256) sh_h[i] = 0;
+    __syncthreads();
+
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + tid; i < vocab; i += stride) {
+        uint32_t key = float_to_ordered(lb[i]);
+        if (CHK_SHIFT == 0 || ((key >> CHK_SHIFT) == target)) {
+            uint32_t bin = (key >> SHIFT) & MASK;
+            atomicAdd(&sh_h[bin], 1);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < BINS; i += 256) {
+        int c = sh_h[i];
+        if (c > 0) atomicAdd(&hist[i], c);
+    }
+}
+
+template <int BITS, int BINS>
+__global__ void k_topk_find_pass(int* __restrict__ scratch) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    int* sc = scratch + (int64_t)b * TOPK_SCRATCH_INTS_PER_B;
+    int* hist = sc;
+    int* meta = sc + 2048;
+
+    __shared__ int sh_h[BINS];
+    for (int i = tid; i < BINS; i += 256) {
+        sh_h[i] = hist[i];
+        hist[i] = 0;
+    }
+    __syncthreads();
+
+    if (tid < 32) {
+        const int rem = meta[1];
+        const int chunk_sz = BINS / 32; // 64 for 2048, 32 for 1024
+        const int hi = BINS - 1 - tid * chunk_sz;
+        const int lo = hi - chunk_sz + 1;
+
+        int csum = 0;
+        for (int bin = hi; bin >= lo; --bin) csum += sh_h[bin];
+
+        // Inclusive prefix sum across warp lanes (descending bin order)
+        int cum = csum;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            int up = __shfl_up_sync(0xFFFFFFFFu, cum, off);
+            if (tid >= off) cum += up;
+        }
+        int prev_cum = cum - csum;
+
+        if (prev_cum < rem && cum >= rem) {
+            int acc = prev_cum;
+            for (int bin = hi; bin >= lo; --bin) {
+                int cnt = sh_h[bin];
+                if (acc + cnt >= rem) {
+                    meta[0] = (meta[0] << BITS) | bin;
+                    meta[1] = rem - acc;
+                    meta[2] += acc;
+                    break;
+                }
+                acc += cnt;
+            }
+        }
+    }
+}
+
+__global__ void k_topk_collect(const float* __restrict__ logits, int64_t vocab,
+                               int* __restrict__ scratch,
+                               float* __restrict__ out_vals, int* __restrict__ out_idx) {
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float* lb = logits + (int64_t)b * vocab;
+    int* sc = scratch + (int64_t)b * TOPK_SCRATCH_INTS_PER_B;
+    int* meta = sc + 2048;
+
+    const uint32_t kth_key = (uint32_t)meta[0];
+    const int rem = meta[1];
+    const int strict = meta[2];
+    const int k_eff = meta[5];
+    const int out_base = b * TOPK_GPU_MAX;
+
+    const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + tid; i < vocab; i += stride) {
+        float v = lb[i];
+        uint32_t key = float_to_ordered(v);
+        if (key > kth_key) {
+            int pos = atomicAdd(&meta[3], 1);
+            if (pos < k_eff) {
+                out_vals[out_base + pos] = v;
+                out_idx[out_base + pos] = (int)i;
+            }
+        } else if (key == kth_key) {
+            int eq_pos = atomicAdd(&meta[4], 1);
+            if (eq_pos < rem) {
+                int pos = strict + eq_pos;
+                out_vals[out_base + pos] = v;
+                out_idx[out_base + pos] = (int)i;
+            }
+        }
+    }
+}
+
+__global__ void k_topk_sort64(int* __restrict__ scratch,
+                              float* __restrict__ out_vals, int* __restrict__ out_idx) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x; // 0..63
+    const int* meta = scratch + (int64_t)b * TOPK_SCRATCH_INTS_PER_B + 2048;
+    const int k_eff = meta[5];
+    const int out_base = b * TOPK_GPU_MAX;
+
+    __shared__ uint32_t sk[64];
+    __shared__ float    sv[64];
+    __shared__ int      si[64];
+
+    float mv = (tid < k_eff) ? out_vals[out_base + tid] : -1e38f;
+    int   mi = (tid < k_eff) ? out_idx[out_base + tid]  : 0x7FFFFFFF;
+    uint32_t mk = (tid < k_eff) ? float_to_ordered(mv) : 0u;
+
+    sk[tid] = mk;
+    sv[tid] = mv;
+    si[tid] = mi;
+    __syncthreads();
+
+    for (int sz = 2; sz <= 64; sz <<= 1) {
+        for (int st = sz >> 1; st > 0; st >>= 1) {
+            int p = tid ^ st;
+            uint32_t pk = sk[p];
+            float    pv = sv[p];
+            int      pi = si[p];
+            __syncthreads();
+            bool i_am_low = (tid < p);
+            bool up = ((tid & sz) == 0);
+            bool want_better = (up == i_am_low);
+            bool p_better = (pk > mk) || (pk == mk && pi < mi);
+            if (want_better == p_better) {
+                mk = pk;
+                mv = pv;
+                mi = pi;
+            }
+            sk[tid] = mk;
+            sv[tid] = mv;
+            si[tid] = mi;
+            __syncthreads();
+        }
+    }
+
+    out_vals[out_base + tid] = mv;
+    out_idx[out_base + tid] = mi;
+}
+
+void topk_logits_cuda(const float* logits, int64_t vocab, int* d_scratch,
+                      float* out_vals, int* out_idx, cudaStream_t s) {
+    topk_logits_batch_cuda(logits, vocab, d_scratch, out_vals, out_idx, 1, s);
+}
+
+void topk_logits_batch_cuda(const float* logits, int64_t vocab, int* d_scratch,
+                            float* out_vals, int* out_idx, int B, cudaStream_t s) {
+    if (B <= 0 || vocab <= 0) return;
+    k_topk_init<<<(unsigned)B, 256, 0, s>>>(d_scratch, vocab);
+    k_topk_hist_pass<21, 0x7FFu, 0, 2048><<<dim3(128, (unsigned)B), 256, 0, s>>>(logits, vocab, d_scratch);
+    k_topk_find_pass<11, 2048><<<(unsigned)B, 256, 0, s>>>(d_scratch);
+    k_topk_hist_pass<10, 0x7FFu, 21, 2048><<<dim3(128, (unsigned)B), 256, 0, s>>>(logits, vocab, d_scratch);
+    k_topk_find_pass<11, 2048><<<(unsigned)B, 256, 0, s>>>(d_scratch);
+    k_topk_hist_pass<0, 0x3FFu, 10, 1024><<<dim3(128, (unsigned)B), 256, 0, s>>>(logits, vocab, d_scratch);
+    k_topk_find_pass<10, 1024><<<(unsigned)B, 256, 0, s>>>(d_scratch);
+    k_topk_collect<<<dim3(128, (unsigned)B), 256, 0, s>>>(logits, vocab, d_scratch, out_vals, out_idx);
+    k_topk_sort64<<<(unsigned)B, 64, 0, s>>>(d_scratch, out_vals, out_idx);
 }
 
 __global__ void k_record_ts(uint64_t* dst, int idx) {

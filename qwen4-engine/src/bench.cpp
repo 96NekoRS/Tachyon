@@ -50,7 +50,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "tokenizer load_from_gguf failed\n");
         return 1;
     }
-    bool use_mtp = (mtp_k > 0 && temp <= 0.0f && m.mtp_enabled());
+    bool use_mtp = (mtp_k > 0 && m.mtp_enabled());
     auto t_load1 = std::chrono::steady_clock::now();
     printf("Loaded in %.2fs (PLE=%s, MTP=%s(K=%d), CUDA Graph=%s)\n",
            std::chrono::duration<double>(t_load1 - t_load0).count(),
@@ -97,13 +97,13 @@ int main(int argc, char** argv) {
         m.reset();
     }
 
-    // Prefill
-    int next_tok = 0;
+    // Prefill (batched B=4 skipping LM head + sampler on non-final tokens)
+    int reused = 0;
     auto t_pf0 = std::chrono::steady_clock::now();
-    for (int id : ids) next_tok = m.forward(id, temp, top_k, top_p, use_graph, use_mtp);
+    int next_tok = m.prefill_and_sample(ids, temp, top_k, top_p, use_graph, use_mtp, &reused);
     auto t_pf1 = std::chrono::steady_clock::now();
     double pf_sec = std::chrono::duration<double>(t_pf1 - t_pf0).count();
-    printf("Prefill: %zu tokens in %.3fs (%.2f tok/s)\n", ids.size(), pf_sec, ids.size() / pf_sec);
+    printf("Prefill: %zu tokens (%d cached) in %.3fs (%.2f tok/s)\n", ids.size(), reused, pf_sec, ids.size() / pf_sec);
 
     MtpStats mtp_stats{};
     if (bench_mode) {
@@ -112,7 +112,9 @@ int main(int argc, char** argv) {
             int warm = 0;
             while (warm < 8) {
                 std::vector<int> acc;
-                next_tok = m.step_mtp(next_tok, mtp_k, acc, nullptr, use_graph);
+                next_tok = (temp <= 0.0f)
+                    ? m.step_mtp(next_tok, mtp_k, acc, nullptr, use_graph)
+                    : m.step_mtp_sampled(next_tok, mtp_k, temp, top_k, top_p, acc, nullptr, use_graph);
                 warm += 1 + (int)acc.size();
             }
             auto t0 = std::chrono::steady_clock::now();
@@ -121,7 +123,9 @@ int main(int argc, char** argv) {
             out.push_back(next_tok);
             while ((int)out.size() < n_tok + 1) {
                 std::vector<int> acc;
-                next_tok = m.step_mtp(next_tok, mtp_k, acc, &mtp_stats, use_graph);
+                next_tok = (temp <= 0.0f)
+                    ? m.step_mtp(next_tok, mtp_k, acc, &mtp_stats, use_graph)
+                    : m.step_mtp_sampled(next_tok, mtp_k, temp, top_k, top_p, acc, &mtp_stats, use_graph);
                 for (int dt : acc) out.push_back(dt);
                 out.push_back(next_tok);
             }
@@ -167,7 +171,9 @@ int main(int argc, char** argv) {
             if ((int)out.size() >= n_tok) { fflush(stdout); break; }
             if (use_mtp) {
                 std::vector<int> acc;
-                int nxt = m.step_mtp(next_tok, mtp_k, acc, &mtp_stats, use_graph);
+                int nxt = (temp <= 0.0f)
+                    ? m.step_mtp(next_tok, mtp_k, acc, &mtp_stats, use_graph)
+                    : m.step_mtp_sampled(next_tok, mtp_k, temp, top_k, top_p, acc, &mtp_stats, use_graph);
                 bool stopped = false;
                 for (int dt : acc) {
                     if (tk.is_eos(dt) || (int)out.size() >= n_tok) { stopped = true; break; }

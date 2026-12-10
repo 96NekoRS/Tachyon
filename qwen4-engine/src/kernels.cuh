@@ -61,34 +61,45 @@ void mtp_eh_proj_cuda(const float* d_emb, const float* d_h,
                       BlockQ8_1* d_eh_q8, float* d_hc_out,
                       int64_t hc, int64_t hidden, float eps, cudaStream_t s);
 
-// ---- full attention (GQA + QK RMSNorm + partial NeoX RoPE + FP16 KV + Online Softmax + Gate) ----
+// ---- full attention (GQA + QK RMSNorm + partial NeoX RoPE + Paged INT8 KV + Split-K Online Softmax + Gate) ----
+static constexpr int KV_PAGE_TOKENS = 2048;
+static constexpr int KV_PAGE_SHIFT  = 11;
+static constexpr int KV_PAGE_MASK   = KV_PAGE_TOKENS - 1;
+static constexpr int ATTN_SPLITS    = 8;
+
 void qk_norm_rope_kvstore_cuda(const float* qbuf, const float* kbuf, const float* vbuf,
                                const float* q_norm_w, const float* k_norm_w,
                                float* d_q, float* d_gate,
-                               __half* d_k_cache, __half* d_v_cache,
-                               const int* d_pos, int64_t full_i, int64_t ctx_len,
+                               int8_t* const* d_k_pages, int8_t* const* d_v_pages,
+                               __half* const* d_k_scales, __half* const* d_v_scales,
+                               const int* d_pos, int64_t full_i,
                                int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                int64_t rope_dim, float rope_base, float eps, cudaStream_t s);
 
 void qk_norm_rope_kvstore_batch_cuda(const float* qbuf, const float* kbuf, const float* vbuf,
                                      const float* q_norm_w, const float* k_norm_w,
                                      float* d_q, float* d_gate,
-                                     __half* d_k_cache, __half* d_v_cache,
-                                     const int* d_pos, int64_t full_i, int64_t ctx_len,
+                                     int8_t* const* d_k_pages, int8_t* const* d_v_pages,
+                                     __half* const* d_k_scales, __half* const* d_v_scales,
+                                     const int* d_pos, int64_t full_i,
                                      int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                      int64_t rope_dim, float rope_base, float eps, int B, cudaStream_t s);
 
 void attn_decode_gqa_gated_q8_cuda(const float* d_q, const float* d_gate,
-                                   const __half* d_k_cache, const __half* d_v_cache,
+                                   const int8_t* const* d_k_pages, const int8_t* const* d_v_pages,
+                                   const __half* const* d_k_scales, const __half* const* d_v_scales,
                                    float* d_out, BlockQ8_1* d_out_q8,
-                                   const int* d_pos, int64_t full_i, int64_t ctx_len,
+                                   float* d_split_m, float* d_split_l, float* d_split_o,
+                                   const int* d_pos, int64_t full_i,
                                    int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                    float scale, cudaStream_t s);
 
 void attn_decode_gqa_gated_q8_batch_cuda(const float* d_q, const float* d_gate,
-                                         const __half* d_k_cache, const __half* d_v_cache,
+                                         const int8_t* const* d_k_pages, const int8_t* const* d_v_pages,
+                                         const __half* const* d_k_scales, const __half* const* d_v_scales,
                                          float* d_out, BlockQ8_1* d_out_q8,
-                                         const int* d_pos, int64_t full_i, int64_t ctx_len,
+                                         float* d_split_m, float* d_split_l, float* d_split_o,
+                                         const int* d_pos, int64_t full_i,
                                          int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                          float scale, int B, cudaStream_t s);
 
@@ -152,13 +163,17 @@ void moe_gate_up_swiglu_q8_cuda(const void* w_gate, GgmlType gate_t,
                                 const void* w_up, GgmlType up_t,
                                 const BlockQ8_1* x_q8, BlockQ8_1* out_q8,
                                 const int* topk_idx, int k,
-                                int64_t moe_inter, int64_t hidden, cudaStream_t s);
+                                int64_t moe_inter, int64_t hidden, cudaStream_t s,
+                                const uint8_t* const* gate_bases = nullptr,
+                                const uint8_t* const* up_bases = nullptr);
 
 void moe_gate_up_swiglu_q8_batch_cuda(const void* w_gate, GgmlType gate_t,
                                       const void* w_up, GgmlType up_t,
                                       const BlockQ8_1* x_q8, BlockQ8_1* out_q8,
                                       const int* topk_idx, int k,
-                                      int64_t moe_inter, int64_t hidden, int B, cudaStream_t s);
+                                      int64_t moe_inter, int64_t hidden, int B, cudaStream_t s,
+                                      const uint8_t* const* gate_bases = nullptr,
+                                      const uint8_t* const* up_bases = nullptr);
 
 void shexp_gate_up_swiglu_q8_cuda(const void* w_gate, GgmlType gate_t,
                                   const void* w_up, GgmlType up_t,
@@ -182,7 +197,19 @@ void moe_down_shexp_hc_combine_cuda(const void* w_down_exps, GgmlType down_t,
                                     const float* shexp_gate,
                                     float* d_hc, const float* d_hc_inj_w,
                                     int k, int64_t moe_inter, int64_t hidden,
-                                    int64_t hc, cudaStream_t s);
+                                    int64_t hc, cudaStream_t s,
+                                    const uint8_t* const* down_bases = nullptr);
+
+// Copy the routed experts for this step into a compact VRAM buffer.
+// Hits stay in the resident cache; misses are copied once from host-mapped weights.
+void stage_experts_cuda(const int* topk,
+                        const uint8_t* src_gate, const uint8_t* src_up, const uint8_t* src_down,
+                        uint8_t* cache, int* table, int* slot_key, uint8_t* ref_bit, int* clock,
+                        const uint8_t** gate_ptrs, const uint8_t** up_ptrs, const uint8_t** down_ptrs,
+                        int layer, int n_experts, int k, int B, int n_slots,
+                        int64_t slot_span, int64_t up_off, int64_t down_off,
+                        int64_t gate_bytes, int64_t up_bytes, int64_t down_bytes,
+                        cudaStream_t s);
 
 void moe_down_shexp_hc_combine_batch_cuda(const void* w_down_exps, GgmlType down_t,
                                           const void* w_down_shexp, GgmlType shexp_t,
@@ -191,14 +218,24 @@ void moe_down_shexp_hc_combine_batch_cuda(const void* w_down_exps, GgmlType down
                                           const float* shexp_gate,
                                           float* d_hc, const float* d_hc_inj_w,
                                           int k, int64_t moe_inter, int64_t hidden,
-                                          int64_t hc, int B, cudaStream_t s);
+                                          int64_t hc, int B, cudaStream_t s,
+                                          const uint8_t* const* down_bases = nullptr);
 
 // ---- sampler ----
+static constexpr int TOPK_GPU_MAX = 64;
+static constexpr int TOPK_SCRATCH_INTS_PER_B = 2048 + 8;
+
 void argmax_cuda(const float* logits, int64_t vocab,
                  float* tmp_vals, int* tmp_idx, int* d_out, cudaStream_t s);
 
 void argmax_batch_cuda(const float* logits, int64_t vocab,
                        float* tmp_vals, int* tmp_idx, int* d_out, int B, cudaStream_t s);
+
+void topk_logits_cuda(const float* logits, int64_t vocab, int* d_scratch,
+                      float* out_vals, int* out_idx, cudaStream_t s);
+
+void topk_logits_batch_cuda(const float* logits, int64_t vocab, int* d_scratch,
+                            float* out_vals, int* out_idx, int B, cudaStream_t s);
 
 // ---- GPU nanosecond timer (graph-capturable) ----
 void record_ts_cuda(uint64_t* d_ts, int idx, cudaStream_t s);

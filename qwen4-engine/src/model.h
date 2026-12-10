@@ -141,6 +141,16 @@ class Model {
 public:
     static constexpr int MAX_BATCH = 4;
     static constexpr int RING_SLOTS = 4;
+    static constexpr int MAX_CHECKPOINTS = 3;
+
+    struct StateCheckpoint {
+        std::vector<int> tokens;
+        bool mtp_kv_valid = false;
+        std::vector<float> ssm;
+        std::vector<float> conv;
+        std::vector<float> ple_conv;
+        std::vector<float> h_pending;
+    };
 
     Model() = default;
     Model(const Model&) = delete;
@@ -152,10 +162,18 @@ public:
     void unload();
     void reset();
 
+    int prefill_and_sample(const std::vector<int>& ids, float temp = 0.0f, int top_k = 20, float top_p = 0.95f,
+                           bool use_graph = true, bool track_mtp = false,
+                           int* out_reused_tokens = nullptr, int checkpoint_split_pos = -1);
+    void save_checkpoint();
+    int restore_prefix(const std::vector<int>& ids, bool need_mtp);
     int forward(int token, float temp = 0.0f, int top_k = 20, float top_p = 0.95f,
                 bool use_graph = true, bool track_mtp = false);
     int step_mtp(int current_tok, int K, std::vector<int>& out_new_tokens,
                  MtpStats* stats = nullptr, bool use_graph = true);
+    int step_mtp_sampled(int current_tok, int K, float temp, int top_k, float top_p,
+                         std::vector<int>& out_new_tokens, MtpStats* stats = nullptr,
+                         bool use_graph = true);
     int forward_profile(int token, ProfileBreakdown& stats);
     bool debug_verify_batch_vs_seq(const std::vector<int>& prefix, const std::vector<int>& probe,
                                    int& out_argmax_mismatches, double& out_max_abs_diff, double& out_min_cos);
@@ -176,6 +194,15 @@ private:
     int ctx_len_ = 0;
     bool ple_active_ = false;
     bool mtp_loaded_ = false;
+    bool expert_cache_on_ = false;
+    std::vector<bool> layer_expert_cached_;
+    int n_cache_slots_ = 0;
+    int64_t slot_span_ = 0;
+    int64_t cache_up_off_ = 0;
+    int64_t cache_down_off_ = 0;
+    std::vector<int64_t> layer_gate_bytes_;
+    std::vector<int64_t> layer_up_bytes_;
+    std::vector<int64_t> layer_down_bytes_;
     int ring_slot_ = 0;
     uint64_t rng_state_ = 0x9E3779B97F4A7C15ULL;
 
@@ -185,12 +212,28 @@ private:
     cudaEvent_t ev_join_ = nullptr;
     cudaGraph_t graph_ = nullptr;
     cudaGraphExec_t graph_exec_ = nullptr;
+    cudaGraph_t graph_sample_ = nullptr;
+    cudaGraphExec_t graph_sample_exec_ = nullptr;
+    cudaGraph_t graph_sample_topk_ = nullptr;
+    cudaGraphExec_t graph_sample_topk_exec_ = nullptr;
     cudaGraph_t graph_mtp_draft_ = nullptr;
     cudaGraphExec_t graph_mtp_draft_exec_ = nullptr;
+    cudaGraph_t graph_mtp_draft_topk_ = nullptr;
+    cudaGraphExec_t graph_mtp_draft_topk_exec_ = nullptr;
     cudaGraph_t graph_mtp_kv_ = nullptr;
     cudaGraphExec_t graph_mtp_kv_exec_ = nullptr;
     cudaGraph_t graph_verify_[MAX_BATCH + 1] = {};
     cudaGraphExec_t graph_verify_exec_[MAX_BATCH + 1] = {};
+    cudaGraph_t graph_verify_topk_[MAX_BATCH + 1] = {};
+    cudaGraphExec_t graph_verify_topk_exec_[MAX_BATCH + 1] = {};
+    cudaGraph_t graph_prefill1_ = nullptr;
+    cudaGraphExec_t graph_prefill1_exec_ = nullptr;
+    cudaGraph_t graph_prefill1_mtp_ = nullptr;
+    cudaGraphExec_t graph_prefill1_mtp_exec_ = nullptr;
+    cudaGraph_t graph_prefill4_ = nullptr;
+    cudaGraphExec_t graph_prefill4_exec_ = nullptr;
+    cudaGraph_t graph_prefill4_mtp_ = nullptr;
+    cudaGraphExec_t graph_prefill4_mtp_exec_ = nullptr;
 
     std::unordered_map<std::string, void*> dev_;
     std::vector<void*> vram_allocs_;
@@ -216,14 +259,38 @@ private:
     int* h_mtp_catchup_pos_ = nullptr;
     int* h_sampled_tok_ = nullptr;
     int* h_sampled_batch_ = nullptr;
+    float* h_topk_vals_ = nullptr;
+    int* h_topk_idx_ = nullptr;
     std::vector<float> h_logits_;
     std::vector<int> token_history_;
+    std::vector<int> kv_tokens_;
+    int64_t mtp_kv_valid_len_ = 0;
+    std::vector<StateCheckpoint> checkpoints_;
 
-    // Device persistent state (4-slot ring buffers for zero-copy rollback)
-    __half* d_k_cache_ = nullptr;
-    __half* d_v_cache_ = nullptr;
-    __half* d_k_cache_mtp_ = nullptr;
-    __half* d_v_cache_mtp_ = nullptr;
+    // Device persistent paged INT8 KV state + 4-slot ring buffers for GDN/PLE rollback
+    int max_kv_pages_ = 0;
+    int kv_pages_allocated_ = 0;
+    bool has_mtp_kv_ = false;
+    bool kv_host_spilled_logged_ = false;
+    int8_t** d_k_pages_ = nullptr;
+    int8_t** d_v_pages_ = nullptr;
+    __half** d_k_scales_ = nullptr;
+    __half** d_v_scales_ = nullptr;
+    int8_t** d_k_pages_mtp_ = nullptr;
+    int8_t** d_v_pages_mtp_ = nullptr;
+    __half** d_k_scales_mtp_ = nullptr;
+    __half** d_v_scales_mtp_ = nullptr;
+    std::vector<int8_t*> h_k_pages_;
+    std::vector<int8_t*> h_v_pages_;
+    std::vector<__half*> h_k_scales_;
+    std::vector<__half*> h_v_scales_;
+    std::vector<int8_t*> h_k_pages_mtp_;
+    std::vector<int8_t*> h_v_pages_mtp_;
+    std::vector<__half*> h_k_scales_mtp_;
+    std::vector<__half*> h_v_scales_mtp_;
+    float* d_attn_split_m_ = nullptr;
+    float* d_attn_split_l_ = nullptr;
+    float* d_attn_split_o_ = nullptr;
     float* d_ssm_ = nullptr;
     float* d_conv_state_ = nullptr;
     float* d_ple_conv_state_ = nullptr;
@@ -268,6 +335,14 @@ private:
     float* d_router_ = nullptr;
     int* d_topk_idx_ = nullptr;
     float* d_topk_w_ = nullptr;
+    uint8_t* d_expert_cache_ = nullptr;
+    int* d_expert_table_ = nullptr;
+    int* d_expert_slot_key_ = nullptr;
+    uint8_t* d_expert_ref_ = nullptr;
+    int* d_expert_clock_ = nullptr;
+    const uint8_t** d_gate_ptrs_ = nullptr;
+    const uint8_t** d_up_ptrs_ = nullptr;
+    const uint8_t** d_down_ptrs_ = nullptr;
     float* d_moe_shexp_act_ = nullptr;
     BlockQ8_1* d_moe_shexp_q8_ = nullptr;
     float* d_shexp_gate_ = nullptr;
@@ -275,6 +350,9 @@ private:
     float* d_logits_ = nullptr;
     float* d_argmax_vals_ = nullptr;
     int* d_argmax_idx_ = nullptr;
+    int* d_topk_scratch_ = nullptr;
+    float* d_topk_vals_ = nullptr;
+    int* d_topk_idx_out_ = nullptr;
     int* d_pos_ = nullptr;
     int* d_ring_slot_ = nullptr;
     int* d_mtp_pos_ = nullptr;
@@ -286,12 +364,18 @@ private:
     const uint8_t* tens(const std::string& name, GgmlType& t) const;
     const float* tensf(const std::string& name) const;
     bool upload_tensor(const std::string& name, size_t& vram_budget, bool prefer_vram);
+    bool ensure_kv_pages(int64_t needed_tokens);
     void dequant_token_emb(int token, float* dst) const;
     void compute_ple_rows(int token, const int* extra_hist, int n_extra, int64_t* rows_16) const;
     void prepare_host_inputs(int token);
-    void enqueue_trunk_layers(int B, bool greedy_argmax);
-    void enqueue_forward(bool greedy_argmax);
-    void enqueue_forward_batch(int B, bool greedy_argmax);
-    void enqueue_mtp_step(bool with_logits);
+    enum class LogitsMode { None, Full, Argmax, TopK };
+
+    void bind_moe(const LayerWeights& L, int layer, int B,
+                  const uint8_t*& gate, const uint8_t*& up, const uint8_t*& down, const int*& idx);
+    void enqueue_trunk_layers(int B, LogitsMode mode);
+    void enqueue_forward(LogitsMode mode);
+    void enqueue_forward_batch(int B, LogitsMode mode);
+    void enqueue_mtp_step(bool with_logits, bool use_topk = false, const int* pos_ptr = nullptr);
+    double next_rand_f64();
     int sample_stochastic(float temp, int top_k, float top_p);
 };

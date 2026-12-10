@@ -34,6 +34,7 @@ int g_think_end_id = -1;
 
 // Lock-free Prometheus telemetry counters (scraped 1Hz by Tachyon TelemetryCollector)
 std::atomic<uint64_t> g_prompt_tokens_total{0};
+std::atomic<uint64_t> g_prompt_tokens_cached_total{0};
 std::atomic<uint64_t> g_prompt_us_total{0};
 std::atomic<uint64_t> g_tokens_predicted_total{0};
 std::atomic<uint64_t> g_tokens_predicted_us_total{0};
@@ -379,6 +380,7 @@ bool is_stop_token(int tok) {
 
 std::string build_metrics_text() {
     uint64_t prompt_toks = g_prompt_tokens_total.load(std::memory_order_relaxed);
+    uint64_t cached_toks = g_prompt_tokens_cached_total.load(std::memory_order_relaxed);
     uint64_t prompt_us = g_prompt_us_total.load(std::memory_order_relaxed);
     uint64_t pred_toks = g_tokens_predicted_total.load(std::memory_order_relaxed);
     uint64_t pred_us = g_tokens_predicted_us_total.load(std::memory_order_relaxed);
@@ -391,7 +393,7 @@ std::string build_metrics_text() {
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(6);
     ss << "llamacpp:prompt_tokens_total " << prompt_toks << "\n";
-    ss << "llamacpp:prompt_tokens_cached_total 0\n";
+    ss << "llamacpp:prompt_tokens_cached_total " << cached_toks << "\n";
     ss << "llamacpp:n_tokens_max " << max_seq << "\n";
     ss << "llamacpp:prompt_seconds_total " << ((double)prompt_us / 1e6) << "\n";
     ss << "llamacpp:tokens_predicted_total " << pred_toks << "\n";
@@ -408,25 +410,26 @@ std::string build_metrics_text() {
     return ss.str();
 }
 
-std::string build_timings_json(int prompt_n, double prompt_ms, int predicted_n, double predicted_ms) {
-    double p_tps = (prompt_ms > 0.01 && prompt_n > 0) ? ((double)prompt_n * 1000.0 / prompt_ms) : 0.0;
+std::string build_timings_json(int eval_prompt_n, double prompt_ms, int predicted_n, double predicted_ms, int cache_n) {
+    double p_tps = (prompt_ms > 0.01 && eval_prompt_n > 0) ? ((double)eval_prompt_n * 1000.0 / prompt_ms) : 0.0;
     double g_tps = (predicted_ms > 0.01 && predicted_n > 0) ? ((double)predicted_n * 1000.0 / predicted_ms) : 0.0;
     std::ostringstream ss;
     ss << std::fixed << std::setprecision(3);
-    ss << "{\"prompt_n\":" << prompt_n
+    ss << "{\"prompt_n\":" << eval_prompt_n
        << ",\"prompt_ms\":" << prompt_ms
        << ",\"prompt_per_second\":" << p_tps
        << ",\"predicted_n\":" << predicted_n
        << ",\"predicted_ms\":" << predicted_ms
        << ",\"predicted_per_second\":" << g_tps
-       << ",\"cache_n\":0}";
+       << ",\"cache_n\":" << cache_n << "}";
     return ss.str();
 }
 
-std::string build_usage_json(int prompt_n, int predicted_n) {
+std::string build_usage_json(int prompt_n, int predicted_n, int cache_n) {
     return "{\"prompt_tokens\":" + std::to_string(prompt_n) +
            ",\"completion_tokens\":" + std::to_string(predicted_n) +
-           ",\"total_tokens\":" + std::to_string(prompt_n + predicted_n) + "}";
+           ",\"total_tokens\":" + std::to_string(prompt_n + predicted_n) +
+           ",\"prompt_tokens_details\":{\"cached_tokens\":" + std::to_string(cache_n) + "}}";
 }
 
 struct ThinkRouter {
@@ -585,18 +588,31 @@ void handle_client(SOCKET c) {
         int ctx_room = std::max(1, g_ctx_len - prompt_n - 1);
         int target_max_tokens = std::min(max_tokens, ctx_room);
 
-        g_model.reset();
-        bool use_mtp = (temp <= 0.0f && g_mtp_k > 0 && g_model.mtp_enabled());
-
-        auto t_prefill_start = std::chrono::steady_clock::now();
-        int next_tok = 0;
-        for (int id : ids) {
-            next_tok = g_model.forward(id, temp, top_k, top_p, true, use_mtp);
+        bool use_mtp = (g_mtp_k > 0 && g_model.mtp_enabled());
+        int split_pos = -1;
+        if (is_chat) {
+            size_t sys_end = prompt.find("<|im_end|>\n");
+            if (sys_end != std::string::npos && prompt.find("<|im_start|>", sys_end + 11) != std::string::npos) {
+                auto sys_ids = g_tk.encode(prompt.substr(0, sys_end + 11));
+                if ((int)sys_ids.size() >= 32 && (int)sys_ids.size() + 4 < prompt_n &&
+                    std::equal(sys_ids.begin(), sys_ids.end(), ids.begin())) {
+                    split_pos = (int)sys_ids.size();
+                }
+            }
         }
+
+        int cache_n = 0;
+        auto t_prefill_start = std::chrono::steady_clock::now();
+        int next_tok = g_model.prefill_and_sample(ids, temp, top_k, top_p, true, use_mtp, &cache_n, split_pos);
         auto t_prefill_end = std::chrono::steady_clock::now();
+        if (prompt_n >= 32 && prompt_n - cache_n >= 16) {
+            g_model.save_checkpoint();
+        }
+        int eval_prompt_n = std::max(0, prompt_n - cache_n);
         uint64_t prompt_us = (uint64_t)std::max<int64_t>(
             1, std::chrono::duration_cast<std::chrono::microseconds>(t_prefill_end - t_prefill_start).count());
-        g_prompt_tokens_total.fetch_add((uint64_t)prompt_n, std::memory_order_relaxed);
+        g_prompt_tokens_total.fetch_add((uint64_t)eval_prompt_n, std::memory_order_relaxed);
+        g_prompt_tokens_cached_total.fetch_add((uint64_t)cache_n, std::memory_order_relaxed);
         g_prompt_us_total.fetch_add(prompt_us, std::memory_order_relaxed);
         update_atomic_max(g_max_seq_tokens, (uint64_t)prompt_n);
 
@@ -683,7 +699,9 @@ void handle_client(SOCKET c) {
                 if (use_mtp) {
                     std::vector<int> acc;
                     MtpStats st{};
-                    int nxt = g_model.step_mtp(next_tok, g_mtp_k, acc, &st, true);
+                    int nxt = (temp <= 0.0f)
+                        ? g_model.step_mtp(next_tok, g_mtp_k, acc, &st, true)
+                        : g_model.step_mtp_sampled(next_tok, g_mtp_k, temp, top_k, top_p, acc, &st, true);
                     auto t_step = std::chrono::steady_clock::now();
                     uint64_t mtp_us = (uint64_t)std::max<int64_t>(
                         0, std::chrono::duration_cast<std::chrono::microseconds>(t_step - t_last).count());
@@ -717,12 +735,13 @@ void handle_client(SOCKET c) {
             }
 
             auto t_decode_end = std::chrono::steady_clock::now();
+            if (g_model.seq_len() >= 16) g_model.save_checkpoint();
             double prompt_ms = (double)prompt_us / 1000.0;
             double decode_ms = std::max(0.01,
                 std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count());
             std::string finish_reason = hit_eos ? "stop" : "length";
-            std::string timings = build_timings_json(prompt_n, prompt_ms, emitted, decode_ms);
-            std::string usage = build_usage_json(prompt_n, emitted);
+            std::string timings = build_timings_json(eval_prompt_n, prompt_ms, emitted, decode_ms, cache_n);
+            std::string usage = build_usage_json(prompt_n, emitted, cache_n);
 
             if (is_chat) {
                 std::string fin_ev =
@@ -782,7 +801,9 @@ void handle_client(SOCKET c) {
                 if (use_mtp) {
                     std::vector<int> acc;
                     MtpStats st{};
-                    int nxt = g_model.step_mtp(next_tok, g_mtp_k, acc, &st, true);
+                    int nxt = (temp <= 0.0f)
+                        ? g_model.step_mtp(next_tok, g_mtp_k, acc, &st, true)
+                        : g_model.step_mtp_sampled(next_tok, g_mtp_k, temp, top_k, top_p, acc, &st, true);
                     auto t_step = std::chrono::steady_clock::now();
                     uint64_t mtp_us = (uint64_t)std::max<int64_t>(
                         0, std::chrono::duration_cast<std::chrono::microseconds>(t_step - t_last).count());
@@ -816,12 +837,13 @@ void handle_client(SOCKET c) {
             }
 
             auto t_decode_end = std::chrono::steady_clock::now();
+            if (g_model.seq_len() >= 16) g_model.save_checkpoint();
             double prompt_ms = (double)prompt_us / 1000.0;
             double decode_ms = std::max(0.01,
                 std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count());
             std::string finish_reason = hit_eos ? "stop" : "length";
-            std::string timings = build_timings_json(prompt_n, prompt_ms, emitted, decode_ms);
-            std::string usage = build_usage_json(prompt_n, emitted);
+            std::string timings = build_timings_json(eval_prompt_n, prompt_ms, emitted, decode_ms, cache_n);
+            std::string usage = build_usage_json(prompt_n, emitted, cache_n);
 
             std::string resp;
             if (is_chat) {
